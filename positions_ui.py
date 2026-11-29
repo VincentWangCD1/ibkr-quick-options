@@ -9,9 +9,38 @@ from tkinter import font as tkfont
 from contract_display import option_label, option_parts, compact_exit, pnl_color
 from popup_position import PointerPopup
 from position_add_ui import PositionAddUiMixin
+from position_selection import PositionBoxSelection
 
 
 COST_STOP_PRESETS = ("1", "1.25", "1.5", "1.75", "2", "2.5", "3", "3.5", "4", "4.5", "5", "6", "7", "8", "9", "10")
+
+
+def wrap_position_buttons(frame):
+    """Wrap the buttons in creation order as the window or their captions resize."""
+    buttons = frame.winfo_children()
+    last_layout = None
+
+    def arrange(event=None):
+        nonlocal last_layout
+        width = frame.winfo_width()
+        if width <= 1:
+            return
+        sizes = tuple((b.winfo_reqwidth(), b.winfo_reqheight()) for b in buttons)
+        if last_layout == (width, sizes):
+            return
+        last_layout = width, sizes
+        x = y = row_height = 0
+        for button, (button_width, button_height) in zip(buttons, sizes):
+            if x and x + button_width > width:
+                x, y, row_height = 0, y + row_height + 3, 0
+            button.place(x=x, y=y)
+            x += button_width + 5
+            row_height = max(row_height, button_height)
+        frame.configure(height=y + row_height)
+
+    frame.bind("<Configure>", arrange)
+    for button in buttons:
+        button.bind("<Configure>", arrange, add="+")
 
 
 def number(value, digits=2, signed=False):
@@ -51,6 +80,10 @@ class PositionsUiMixin(PositionAddUiMixin):
         self.position_add_dialog = None
         self.position_summary = None
         self.position_detail = None
+        self.position_selection_color = None
+        self.position_box = None
+        self.mid_close_buttons = []
+        self.mid_flatten_btn = None
 
     def build_position_panel(self):
         summary = ttk.Frame(self.position_tab)
@@ -62,21 +95,31 @@ class PositionsUiMixin(PositionAddUiMixin):
         self.position_summary_label.pack(side="left", anchor="w")
         bar = ttk.Frame(self.position_tab)
         bar.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        bar.columnconfigure(0, weight=1)
+        actions = ttk.Frame(bar)
+        actions.grid(row=0, column=0, sticky="ew")
+        utilities = ttk.Frame(bar)
+        utilities.grid(row=0, column=1, sticky="ne")
+        shortcuts = ttk.Frame(bar)
+        shortcuts.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 0))
         self.close_buttons = []
         for text, percent in (("市价平所选 100%", 100), ("平 25%", 25), ("平 50%", 50)):
-            button = ttk.Button(bar, text=text, command=lambda p=percent: self.close_selected(p))
-            button.pack(side="left", padx=(0, 5))
+            button = ttk.Button(actions, text=text, command=lambda p=percent: self.close_selected(p))
             self.close_buttons.append(button)
-        self.position_limit_btn = ttk.Button(bar, text="限价 / 中间价平仓…", command=lambda: self.open_position_close("LMT"))
-        self.position_limit_btn.pack(side="left", padx=3)
-        self.flatten_btn = ttk.Button(bar, text="平全部 SPX 持仓", command=self.close_active_symbol)
-        self.flatten_btn.pack(side="left", padx=5)
-        self.cancel_btn = ttk.Button(bar, text="撤本工具未成交单", command=lambda: self.mutate("cancel_own"))
-        self.cancel_btn.pack(side="right", padx=3)
-        self.position_refresh_btn = ttk.Button(bar, text="刷新持仓 / 回报", command=self.refresh_positions_view)
-        self.position_refresh_btn.pack(side="right", padx=3)
-        self.position_protect_btn = ttk.Button(bar, text="止盈 / 止损设置…", command=self.show_position_protection)
-        self.position_protect_btn.pack(side="left", padx=3)
+            mid_label = "中间价平所选 100%" if percent == 100 else f"中间价平 {percent}%"
+            mid_button = ttk.Button(shortcuts, text=mid_label, command=lambda p=percent: self.close_selected(p, "MID"))
+            self.mid_close_buttons.append(mid_button)
+        self.position_limit_btn = ttk.Button(actions, text="限价 / 中间价平仓…", command=lambda: self.open_position_close("LMT"))
+        self.flatten_btn = ttk.Button(actions, text="平全部 SPX 持仓", command=self.close_active_symbol)
+        self.position_protect_btn = ttk.Button(actions, text="止盈 / 止损设置…", command=self.show_position_protection)
+        self.position_refresh_btn = ttk.Button(utilities, text="刷新持仓 / 回报", command=self.refresh_positions_view)
+        self.position_refresh_btn.pack(side="left", padx=3)
+        self.cancel_btn = ttk.Button(utilities, text="撤本工具未成交单", command=lambda: self.mutate("cancel_own"))
+        self.cancel_btn.pack(side="left", padx=3)
+        self.mid_flatten_btn = ttk.Button(shortcuts, text="中间价平全部 SPX", command=lambda: self.close_active_symbol("MID"))
+        self.reverse_btn = ttk.Button(shortcuts, text="一键反手", command=self.reverse_selected)
+        wrap_position_buttons(actions)
+        wrap_position_buttons(shortcuts)
         cost_tools = ttk.Frame(summary)
         cost_tools.pack(side="right")
         ttk.Label(cost_tools, text="成本倍数").pack(side="left")
@@ -98,11 +141,11 @@ class PositionsUiMixin(PositionAddUiMixin):
             ("合约", 210), ("持仓 / 张数", 106), ("成本 $/份", 80), ("估值 $/份", 80),
             ("最新成交价", 85), ("买一 / 卖一", 110), ("浮动盈亏 $", 98), ("盈亏 %", 82),
             ("市值 $", 80), ("止盈 / 限价平仓", 128), ("止损", 120), ("平仓 / 行情状态", 140)), row=2)
-        self.pos_tree.heading("合约", text="合约 / 标的方向")
+        self.pos_tree.heading("合约", text="合约 / 方向 · 拖动框选")
         self.position_style = ttk.Style(self.root)
         self.position_font = tkfont.Font(family="Microsoft YaHei UI", size=9)
         self.position_style.configure("Positions.Treeview", rowheight=max(48, self.position_font.metrics("linespace") * 2 + 8), font=self.position_font)
-        self.pos_tree.configure(style="Positions.Treeview")
+        self.pos_tree.configure(style="Positions.Treeview", selectmode="extended")
         for column in self.pos_tree["columns"]:
             self.pos_tree.column(column, stretch=False, anchor="w" if column in ("合约", "止盈 / 限价平仓", "止损", "平仓 / 行情状态") else "center")
         self.pos_tree.column("平仓 / 行情状态", stretch=True)
@@ -110,7 +153,7 @@ class PositionsUiMixin(PositionAddUiMixin):
         self.pos_tree.tag_configure("loss", foreground=pnl_color(-1))
         self.pos_tree.bind("<<TreeviewSelect>>", self.position_selected)
         self.pos_tree.bind("<Button-3>", self.position_context_menu)
-        self.pos_tree.bind("<Double-1>", lambda event: self.position_double_click(event))
+        self.position_box = PositionBoxSelection(self.pos_tree, self.position_double_click)
         self.position_detail = self.var("右键持仓可选择市价、限价或中间价平仓，也可设置止盈止损。")
         ttk.Label(self.position_tab, textvariable=self.position_detail, wraplength=1160, foreground="#24506a").grid(row=3, column=0, sticky="ew", pady=5)
         self.build_close_order_panel()
@@ -137,7 +180,28 @@ class PositionsUiMixin(PositionAddUiMixin):
 
     def selected_position(self):
         selected = self.pos_tree.selection()
-        return self.positions_by_id.get(selected[0], {}) if selected else {}
+        return self.positions_by_id.get(selected[0], {}) if len(selected) == 1 else {}
+
+    def selection_items(self):
+        return [dict(conid=p["conid"], quantity=p["quantity"], protection_id=p.get("protection_id"))
+                for key in self.pos_tree.selection() if (p := self.positions_by_id.get(key))]
+
+    def reverse_selected(self):
+        items = self.selection_items()
+        if not items or any(p["quantity"] <= 0 for p in items):
+            self.status.set("请选择买方期权持仓反手。")
+            return
+        if self.budget_mode.get() != "比例 %":
+            self.status.set("请在主界面选择资金比例后反手。")
+            return
+        try:
+            sizing = dict(percent=float(self.percent_input.get()), slippage_pct=float(self.slippage.get()),
+                          commission_per_contract=float(self.fee.get()), min_commission=float(self.min_fee.get()),
+                          max_contracts=int(self.cap.get()), rounding_mode="floor")
+        except (TypeError, ValueError):
+            self.status.set("请核对主界面的资金比例、费用和张数上限。")
+            return
+        self.mutate("reverse_position", items=items, sizing=sizing)
 
     def refresh_positions_view(self):
         if self.connected and not self.has_pending({"refresh_positions"}):
@@ -146,9 +210,12 @@ class PositionsUiMixin(PositionAddUiMixin):
 
     def render_positions(self, positions):
         old_ids = self.pos_tree.get_children()
+        previous_selection = self.pos_tree.selection()
         old_view = self.pos_tree.yview()
         self.positions_by_id = {str(p["conid"]): p for p in positions}
         order_changed = tuple(self.positions_by_id) != old_ids
+        if order_changed and self.position_box:
+            self.position_box.finish()
         for key in old_ids:
             if key not in self.positions_by_id:
                 self.pos_tree.delete(key)
@@ -162,7 +229,7 @@ class PositionsUiMixin(PositionAddUiMixin):
                     self.pos_tree.move(key, "", index)
             else:
                 self.pos_tree.insert("", "end", iid=key, **options)
-        if len(self.positions_by_id) == 1 and not self.selected_position():
+        if order_changed and len(self.positions_by_id) == 1 and not previous_selection:
             self.pos_tree.selection_set(next(iter(self.positions_by_id)))
         if old_view and order_changed:
             self.pos_tree.yview_moveto(old_view[0])
@@ -201,9 +268,15 @@ class PositionsUiMixin(PositionAddUiMixin):
             self.close_panel.grid_remove()
             self.protection_conid = None
         if hasattr(self, "position_style"):
-            self.position_style.map("Positions.Treeview", foreground=[("selected", pnl_color(position.get("unrealized_pnl"), getattr(self, "green_profit", False)))], background=[("selected", "#e8eff7")])
+            color = pnl_color(position.get("unrealized_pnl"), getattr(self, "green_profit", False))
+            if color != self.position_selection_color:
+                self.position_style.map("Positions.Treeview", foreground=[("selected", color)], background=[("selected", "#e8eff7")])
+                self.position_selection_color = color
         if self.position_detail is not None:
-            if not position:
+            count = len(self.pos_tree.selection())
+            if count > 1:
+                self.position_detail.set(f"已选 {count} 笔持仓。平仓比例逐笔计算；反手共用一份资金预算。")
+            elif not position:
                 self.position_detail.set("请选择要平仓的持仓。" if self.positions_by_id else "等待券商持仓回报。")
             else:
                 details = (f'{option_label(position)}  ·  原始代码 {position.get("local_symbol", "")}'
@@ -496,8 +569,8 @@ class PositionsUiMixin(PositionAddUiMixin):
         self.mutate("close_confirm", **args)
 
     def update_position_controls(self, ready, order_pending):
+        position = self.selected_position()
         if hasattr(self, "position_limit_btn"):
-            position = self.selected_position()
             enabled = ready and not order_pending and not self.locked and position and not position.get("close_pending")
             if hasattr(self, "position_add_btn"):
                 can_add = (ready and not order_pending and not self.locked and self.financial_ready and position
@@ -520,11 +593,21 @@ class PositionsUiMixin(PositionAddUiMixin):
             if hasattr(self, "stop_multiple_box"):
                 self.stop_multiple_box.configure(state="normal" if cost_ready or breakeven_ready else "disabled")
             self.position_refresh_btn.configure(state="normal" if ready and not order_pending and not self.has_pending({"refresh_positions"}) else "disabled")
+        if hasattr(self, "close_buttons"):
+            selected = self.selection_items()
+            can_close_selected = (ready and not order_pending and not self.locked and selected
+                                  and all(not self.positions_by_id[str(p["conid"])].get("close_pending")
+                                          or p["protection_id"] for p in selected))
+            can_reverse = can_close_selected and self.financial_ready and all(p["quantity"] > 0 for p in selected)
+            if hasattr(self, "reverse_btn"):
+                self.reverse_btn.configure(state="normal" if can_reverse else "disabled")
             labels = ("市价平所选 100%", "平 25%", "平 50%")
             for button, label, pct in zip(self.close_buttons, labels, (100, 25, 50)):
                 if position and position.get("protection_id"):
                     label = f"撤止损并平 {pct}%"
-                button.configure(text=label, state="normal" if can_close else "disabled")
+                button.configure(text=label, state="normal" if can_close_selected else "disabled")
+            for button in self.mid_close_buttons:
+                button.configure(state="normal" if can_close_selected else "disabled")
         add = getattr(self, "position_add_dialog", None)
         if add and add.get("preview"):
             usable = self.add_preview_usable(ready and not order_pending)
@@ -542,6 +625,8 @@ class PositionsUiMixin(PositionAddUiMixin):
                 state["submit_btn"].configure(state="normal" if usable else "disabled")
 
     def clear_position_display(self):
+        if self.position_box:
+            self.position_box.finish()
         self.dismiss_position_add()
         self.dismiss_position_close()
         if self.position_summary is not None:

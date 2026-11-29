@@ -3,9 +3,11 @@
 SQLite is the durable source; human-readable files are atomic, replaceable
 exports. All file work runs off the UI/broker threads. No network or trading.
 """
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from contextlib import closing
 from datetime import datetime, timedelta, timezone, date
 import hashlib
+import heapq
 import json
 import logging
 import os
@@ -26,6 +28,7 @@ LABELS = {
     'preview_add': '持仓加仓预览', 'add_confirm': '确认加仓', 'raise_cost_stop': '上调原成本止损单',
     'set_breakeven_stop': '一键保本损',
     'close': '平仓/条件单请求', 'close_confirm': '确认平仓', 'close_all': '平全部',
+    'close_selection': '平所选持仓', 'close_symbol_midpoint': '中间价平全部标的持仓',
     'cancel_own': '撤本工具挂单', 'cancel_order': '撤所选订单', 'modify_order': '改单',
     'auto_mid_start': '开启自动中间价', 'auto_mid_stop': '停止自动中间价',
     'preview_pair': '双向开仓预览', 'preview_close': '平仓预览', 'preview_modify': '改单预览',
@@ -84,6 +87,77 @@ def record(event, message='', *, timestamp=None, session='', version='', **field
                          count=fields.pop('count', 1), **fields))
 
 
+class _RankedCounts(Counter):
+    """Match the chronological tie ordering even for late or imported events."""
+    def __init__(self):
+        super().__init__()
+        self.first = {}
+
+    def observe(self, key, count, stamp):
+        self[key] += count
+        if key not in self.first or stamp < self.first[key]:
+            self.first[key] = stamp
+
+    def ranked(self, limit=None):
+        def order(pair):
+            return -pair[1], self.first[pair[0]]
+        if limit is not None:
+            return heapq.nsmallest(limit, self.items(), key=order)
+        return sorted(self.items(), key=order)
+
+
+class _ReportTotals:
+    def __init__(self):
+        self.events, self.manual, self.background = _RankedCounts(), _RankedCounts(), _RankedCounts()
+        self.modes, self.symbols, self.issues = _RankedCounts(), _RankedCounts(), _RankedCounts()
+        self.levels = Counter()
+        self.days = defaultdict(Counter)
+        self.sessions = set()
+        self.elapsed = self.old_count = 0
+        self.last_rowid = 0
+
+    def add(self, item):
+        count = max(1, int(item.get('count', 1)))
+        kind, level = item.get('event', ''), item.get('level', 'INFO')
+        stamp = (item['time'], item['id'])
+        day = self.days[item['day']]
+        self.events.observe(kind, count, stamp)
+        self.levels[level] += count
+        day['records'] += 1
+        self.sessions.add(item.get('session', ''))
+        if item.get('source') == '旧版日志':
+            self.old_count += count
+        if kind == 'heartbeat':
+            self.elapsed += max(0, item.get('seconds', 0))
+        if kind == 'request_dispatched':
+            background = item.get('background')
+            actions = self.background if background else self.manual
+            actions.observe(item.get('action', '未知'), count, stamp)
+            day['background' if background else 'manual'] += count
+            self.modes.observe(item.get('mode') or '未确定', count, stamp)
+            self.symbols.observe(item.get('symbol') or '未选择', count, stamp)
+        if level in ('ERROR', 'WARNING'):
+            message = re.sub(r'(请求|订单)\s*\d+', r'\1 #', item.get('message', ''))
+            self.issues.observe((level, message[:240]), count, stamp)
+            day[level] += count
+
+    def render(self, start, end, title, generated):
+        def section(counter, labels=None):
+            return '\n'.join(f'  {(labels or {}).get(key, key)}：{value}' for key, value in counter.ranked()) or '  暂无记录'
+        daily = '\n'.join(f"  {day} | 日志 {c['records']} 条 | 手动请求 {c['manual']} | 后台请求 {c['background']} | 错误 {c['ERROR']} | 提醒 {c['WARNING']}" for day, c in sorted(self.days.items())) or '  暂无记录'
+        problems = '\n'.join(f'  [{level}] {count} 次：{text}' for (level, text), count in self.issues.ranked(15)) or '  未记录错误/提醒'
+        return (f'{title}\n日期范围：{start} 至 {end}（北京时间）\n最后更新：{generated:%Y-%m-%d %H:%M:%S}\n\n'
+                f"启动记录：{self.events['app_start']} 次；正常关闭记录：{self.events['app_stop']} 次；日志涉及会话：{len(self.sessions - {''})} 个\n"
+                f'记录的运行时间：{self.elapsed / 3600:.2f} 小时（心跳估计，含空闲；不等于实际操作时长）\n'
+                f"错误事件：{self.levels['ERROR']}；提醒事件：{self.levels['WARNING']}；旧版日志：{self.old_count} 条\n\n"
+                f'手动操作请求（已交后台处理，不代表券商接受或成交）\n{section(self.manual, LABELS)}\n\n'
+                f'后台自动查询请求\n{section(self.background, LABELS)}\n\n'
+                f'请求使用的模式\n{section(self.modes)}\n\n请求涉及的标的\n{section(self.symbols)}\n\n'
+                f'每日概览\n{daily}\n\n常见错误 / 提醒\n{problems}\n\n事件分类\n{section(self.events)}\n\n'
+                '说明：这是软件使用与排错记录，不是成交对账或盈亏报表。旧版日志缺少手动/后台分类与心跳，相关统计从升级后开始。\n'
+                '日志按北京时间记日，周一至周日为一周；当期每分钟更新，正常关闭时更新。程序未运行期间不采集，下次启动补齐已有记录的汇总。\n')
+
+
 class ReportStore:
     def __init__(self, root):
         self.root = Path(root)
@@ -97,6 +171,7 @@ class ReportStore:
             CREATE TABLE IF NOT EXISTS day_exports(day TEXT PRIMARY KEY, event_count INTEGER NOT NULL);
         ''')
         self.dirty = set()
+        self._summaries = OrderedDict()
 
     def add(self, item):
         item = sanitize(item)
@@ -139,7 +214,11 @@ class ReportStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.tmp')
         try:
-            temporary.write_text(content, encoding='utf-8')
+            with temporary.open('w', encoding='utf-8') as handle:
+                if isinstance(content, str):
+                    handle.write(content)
+                else:
+                    handle.writelines(content)
             os.replace(temporary, target)
         finally:
             if temporary.exists():
@@ -149,50 +228,36 @@ class ReportStore:
         return (json.loads(row[0]) for row in self.db.execute('SELECT payload FROM events WHERE day BETWEEN ? AND ? ORDER BY time,id', (str(start), str(end))))
 
     def report(self, start, end, title, generated):
-        events, levels, manual, background, modes, symbols, issues = (Counter() for _ in range(7))
-        days = defaultdict(Counter)
-        sessions = set()
-        elapsed, old_count = 0, 0
-        for item in self.rows(start, end):
-            count = max(1, int(item.get('count', 1)))
-            kind, level = item.get('event', ''), item.get('level', 'INFO')
-            events[kind] += count
-            levels[level] += count
-            days[item['day']]['records'] += 1
-            sessions.add(item.get('session', ''))
-            if item.get('source') == '旧版日志':
-                old_count += count
-            if kind == 'heartbeat':
-                elapsed += max(0, item.get('seconds', 0))
-            if kind == 'request_dispatched':
-                action = item.get('action', '未知')
-                (background if item.get('background') else manual)[action] += count
-                days[item['day']]['background' if item.get('background') else 'manual'] += count
-                modes[item.get('mode') or '未确定'] += count
-                symbols[item.get('symbol') or '未选择'] += count
-            if level in ('ERROR', 'WARNING'):
-                # Aggregate request/order number variations without losing the raw detail.
-                message = re.sub(r'(请求|订单)\s*\d+', r'\1 #', item.get('message', ''))
-                issues[(level, message[:240])] += count
-                days[item['day']][level] += count
-        def section(counter, labels=None):
-            return '\n'.join(f'  {(labels or {}).get(key, key)}：{value}' for key, value in counter.most_common()) or '  暂无记录'
-        daily = '\n'.join(f"  {day} | 日志 {c['records']} 条 | 手动请求 {c['manual']} | 后台请求 {c['background']} | 错误 {c['ERROR']} | 提醒 {c['WARNING']}" for day, c in sorted(days.items())) or '  暂无记录'
-        problems = '\n'.join(f'  [{level}] {count} 次：{text}' for (level, text), count in issues.most_common(15)) or '  未记录错误/提醒'
-        return (f'{title}\n日期范围：{start} 至 {end}（北京时间）\n最后更新：{generated:%Y-%m-%d %H:%M:%S}\n\n'
-                f"启动记录：{events['app_start']} 次；正常关闭记录：{events['app_stop']} 次；日志涉及会话：{len(sessions - {''})} 个\n"
-                f'记录的运行时间：{elapsed / 3600:.2f} 小时（心跳估计，含空闲；不等于实际操作时长）\n'
-                f"错误事件：{levels['ERROR']}；提醒事件：{levels['WARNING']}；旧版日志：{old_count} 条\n\n"
-                f'手动操作请求（已交后台处理，不代表券商接受或成交）\n{section(manual, LABELS)}\n\n'
-                f'后台自动查询请求\n{section(background, LABELS)}\n\n'
-                f'请求使用的模式\n{section(modes)}\n\n请求涉及的标的\n{section(symbols)}\n\n'
-                f'每日概览\n{daily}\n\n常见错误 / 提醒\n{problems}\n\n事件分类\n{section(events)}\n\n'
-                '说明：这是软件使用与排错记录，不是成交对账或盈亏报表。旧版日志缺少手动/后台分类与心跳，相关统计从升级后开始。\n'
-                '日志按北京时间记日，周一至周日为一周；当期每分钟更新，正常关闭时更新。程序未运行期间不采集，下次启动补齐已有记录的汇总。\n')
+        key = (str(start), str(end))
+        # The journal is append-only. A rowid also catches backdated imports and
+        # events committed by another instance since our last successful scan.
+        totals = self._summaries.pop(key, None)
+        newest, = self.db.execute('SELECT coalesce(max(rowid), 0) FROM events').fetchone()
+        if totals is None:
+            totals = _ReportTotals()
+            rows = self.db.execute('SELECT payload FROM events WHERE day BETWEEN ? AND ? AND rowid <= ?',
+                                   (*key, newest))
+        else:
+            rows = self.db.execute('SELECT payload FROM events NOT INDEXED WHERE rowid > ? AND rowid <= ? AND day BETWEEN ? AND ?',
+                                   (totals.last_rowid, newest, *key))
+        for payload, in rows:
+            totals.add(json.loads(payload))
+        totals.last_rowid = newest
+        self._summaries[key] = totals
+        if len(self._summaries) > 2:
+            self._summaries.popitem(last=False)
+        return totals.render(start, end, title, generated)
 
     def refresh(self, *, generated=None, all_periods=False):
         generated = generated or now()
         self.commit()
+        # Serialize the file exports with their checkpoints across local instances.
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            exported = self._export(generated, all_periods)
+        self.dirty.difference_update(exported)
+
+    def _export(self, generated, all_periods):
         dirty = set(self.dirty)
         counts = dict(self.db.execute('SELECT day,count(*) FROM events GROUP BY day'))
         exported = dict(self.db.execute('SELECT day,event_count FROM day_exports'))
@@ -212,8 +277,8 @@ class ReportStore:
             next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
             months[day.strftime('%Y-%m')] = (month_start, next_month - timedelta(days=1))
         for day in dirty:
-            text = ''.join(json.dumps(item, ensure_ascii=False) + '\n' for item in self.rows(day, day))
-            self._write(f'daily/{day[:7]}/{day}.jsonl', text)
+            with closing(self.db.execute('SELECT payload FROM events WHERE day=? ORDER BY time,id', (day,))) as rows:
+                self._write(f'daily/{day[:7]}/{day}.jsonl', (payload + '\n' for payload, in rows))
         for key, (start, end) in weeks.items():
             self._write(f'weekly/{key}.txt', self.report(start, end, f'使用周报 {key}', generated))
         for key, (start, end) in months.items():
@@ -221,8 +286,7 @@ class ReportStore:
         iso = generated.isocalendar()
         self._write('最新汇总.txt', f'更新时间：{generated:%Y-%m-%d %H:%M:%S} 北京时间\n\n本周：weekly/{iso.year}-W{iso.week:02}.txt\n本月：monthly/{generated:%Y-%m}.txt\n每日明细：daily/YYYY-MM/YYYY-MM-DD.jsonl\n\nusage.sqlite3 是日志原始记录库；文本和 JSONL 可重新生成。旧 session_*.jsonl 保留。\n历史日志按日期归档保留；不自动删除。\n')
         self.db.executemany('INSERT OR REPLACE INTO day_exports VALUES(?,?)', ((day, counts.get(day, 0)) for day in dirty))
-        self.commit()
-        self.dirty.difference_update(dirty)
+        return dirty
 
     def close(self):
         self.db.close()

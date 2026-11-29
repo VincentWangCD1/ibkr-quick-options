@@ -317,6 +317,7 @@ class AccountData:
         self.timeout = timeout
         self._refreshing = False
         self._last_signature = None
+        self._supplement_account = None
 
     @staticmethod
     def _restore(wrapper, name, previous, was_instance_attribute):
@@ -325,7 +326,7 @@ class AccountData:
         else:
             delattr(wrapper, name)
 
-    def _summary(self, account):
+    async def _summary(self, account):
         wrapper, client = self.ib.wrapper, self.ib.client
         req_id = client.getReqId()
         future = wrapper.startReq(req_id)
@@ -352,7 +353,7 @@ class AccountData:
         failure = ""
         try:
             client.reqAccountSummary(req_id, "All", SUMMARY_TAGS)
-            self.ib._run(asyncio.wait_for(future, timeout=self.timeout))
+            await asyncio.wait_for(future, timeout=self.timeout)
             if not complete:
                 failure = "未收到匹配请求的 accountSummaryEnd"
         except Exception as exc:
@@ -373,7 +374,7 @@ class AccountData:
             wrapper._endReq(req_id)
         return rows, complete, failure
 
-    def _cash_download(self, account):
+    async def _cash_download(self, account):
         """Fresh fallback for USD cash, dated settlement, and account status.
 
         This reads callbacks received between an explicit resubscription and
@@ -407,7 +408,7 @@ class AccountData:
         try:
             self.ib.client.reqAccountUpdates(False, account)
             future = self.ib.reqAccountUpdatesAsync(account)
-            self.ib._run(asyncio.wait_for(future, timeout=self.timeout))
+            await asyncio.wait_for(future, timeout=self.timeout)
             if not complete:
                 failure = "未收到匹配账户的 accountDownloadEnd"
         except Exception as exc:
@@ -421,6 +422,26 @@ class AccountData:
             wrapper._endReq("accountValues")
         return rows, complete, failure
 
+    async def _download(self, account):
+        # Remember only which download was needed, never a balance. Both
+        # requests use this refresh's callbacks and their own end markers.
+        supplement = None
+        if self._supplement_account == account:
+            async with asyncio.TaskGroup() as group:
+                summary_task = group.create_task(self._summary(account))
+                cash_task = group.create_task(self._cash_download(account))
+            summary, supplement = summary_task.result(), cash_task.result()
+        else:
+            summary = await self._summary(account)
+        rows, complete, failure = summary
+        if complete and not failure:
+            tags = {tag for tag, _, currency in rows if currency == "USD"}
+            needs_cash = not (tags & {"CashBalance", "$LEDGER-CashBalance"}) or "SettledCash" not in tags
+            self._supplement_account = account if needs_cash else None
+            if needs_cash and supplement is None:
+                supplement = await self._cash_download(account)
+        return summary, supplement
+
     def refresh(self, account):
         if self._refreshing:
             return financial_view([], complete=False, request_error="资金同步正在进行，请勿重复请求")
@@ -428,16 +449,13 @@ class AccountData:
             return financial_view([], complete=False, request_error="尚未连接到账户，资金未知")
         self._refreshing = True
         try:
-            rows, complete, failure = self._summary(account)
+            (rows, complete, failure), supplement = self.ib._run(self._download(account))
             cash_rows = []
             source = "IBKR fresh account summary + USD ledger"
-            has_usd_cash = any(tag in ("CashBalance", "$LEDGER-CashBalance") and currency == "USD"
-                               for tag, _, currency in rows)
-            has_settled = any(tag == "SettledCash" and currency == "USD" for tag, _, currency in rows)
-            if complete and not failure and (not has_usd_cash or not has_settled):
-                cash_rows, cash_complete, cash_failure = self._cash_download(account)
+            if supplement is not None:
+                cash_rows, cash_complete, cash_failure = supplement
                 complete = complete and cash_complete
-                failure = cash_failure
+                failure = failure or cash_failure
                 source += " + fresh account-value settlement"
             result = financial_view(rows, cash_rows, complete=complete, request_error=failure, source=source)
             signature = (tuple(result["field_names"]), result["base_currency"], result["ready"], result["error"],

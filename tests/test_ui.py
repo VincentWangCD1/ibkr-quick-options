@@ -4,10 +4,79 @@ import asyncio
 import threading
 import time
 import unittest
+from importlib.util import find_spec
 from app import Worker
 
 
 class WorkerIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec("ib_async"), "Install requirements.txt for mock IB adapter checks")
+    def test_local_order_notice_precedes_broker_acknowledgement(self):
+        from unittest.mock import patch
+        from ib_async import IB, MarketOrder, Option
+
+        ib = IB()
+        outbox = queue.Queue()
+        worker = Worker(queue.Queue(), outbox)
+        context = {"id": 17, "queued_at": time.monotonic() - .12}
+        worker.active_job = ("buy", context)
+        worker.job_started = time.monotonic() - .05
+        ib.newOrderEvent += worker.order_sent
+        with patch.object(ib.client, "placeOrder") as transport:
+            order = MarketOrder("BUY", 1, orderId=42)
+            trade = ib.placeOrder(Option(conId=123), order)
+        transport.assert_called_once()
+        self.assertEqual(trade.orderStatus.status, "PendingSubmit")
+        name, timing, error, received = outbox.get_nowait()
+        self.assertEqual((name, error, received), ("order_sent", None, context))
+        self.assertEqual((timing["request_id"], timing["order_id"]), (17, 42))
+        self.assertGreaterEqual(timing["queue_ms"], 65)
+        self.assertGreaterEqual(timing["worker_ms"], 45)
+        self.assertTrue(outbox.empty())
+
+    def test_background_quote_yields_to_exact_order_without_disconnecting(self):
+        started, resume = threading.Event(), threading.Event()
+        calls = []
+        worker = self.worker
+
+        class BusyBroker:
+            def preview_pair(self):
+                try:
+                    started.set()
+                    resume.wait(2)
+                    worker.check_quote_priority()
+                    calls.append("second quote")
+                    return {}
+                finally:
+                    calls.append("released quote resources")
+
+            def buy(self, token):
+                worker.check_quote_priority()
+                calls.append(token)
+                return {"order_id": 1}
+
+            def disconnect(self):
+                calls.append("disconnect")
+
+            def pump(self):
+                pass
+
+        worker.broker = BusyBroker()
+        self.inbox.put(("preview_pair", {}, {"id": 12, "background": True}))
+        self.assertTrue(started.wait(2))
+        worker.yield_quote_id = 12
+        resume.set()
+        self.assertEqual(self.outbox.get(timeout=2), ("preview_pair", None, None,
+                         {"id": 12, "background": True, "yielded_to_order": True}))
+        result, error = self.call("buy", {"id": 13}, token="clicked token")
+        self.assertIsNone(error)
+        self.assertEqual(result["order_id"], 1)
+        # A delayed signal cannot interrupt a different request or a manual preview.
+        self.call("preview_pair", {"id": 14, "background": True})
+        self.call("preview_pair", {"id": 12, "background": False})
+        self.assertEqual(calls, ["released quote resources", "clicked token",
+                                 "second quote", "released quote resources",
+                                 "second quote", "released quote resources"])
+
     def test_delayed_interrupt_for_old_read_cannot_cancel_new_read(self):
         started = threading.Event()
         disconnected = []

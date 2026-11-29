@@ -1,6 +1,8 @@
 """IBKR Quick Options: compact desktop UI, one serialized broker worker."""
 from __future__ import annotations
 import asyncio
+from collections import deque
+from itertools import islice
 import json
 import logging
 import math
@@ -34,21 +36,29 @@ MODES = {"IBKR 实盘": "LIVE", "IBKR 模拟盘": "PAPER", "离线演示（虚�
 MONEYNESS = {"虚值 OTM": "OTM", "平值 ATM": "ATM", "实值 ITM": "ITM"}
 BASE = Path(os.environ.get("QUICKOPTIONS_DATA_HOME") or Path(__file__).resolve().parent)
 READ_REQUESTS = frozenset(("snapshot", "refresh_funds", "refresh_positions", "expirations", "trading_classes", "chain", "preview", "preview_pair", "preview_modify", "preview_close", "preview_add", "prepare_cost_stop", "execution_history", "import_execution_history", "import_flex_reports"))
-ORDER_REQUESTS = frozenset(("buy", "add_confirm", "set_breakeven_stop", "raise_cost_stop", "close", "close_confirm", "close_all", "cancel_own", "modify_order", "cancel_order", "auto_mid_start", "auto_mid_stop"))
+ORDER_REQUESTS = frozenset(("buy", "add_confirm", "set_breakeven_stop", "raise_cost_stop", "close", "close_confirm", "close_all", "close_selection", "close_symbol_midpoint", "reverse_position", "cancel_own", "modify_order", "cancel_order", "auto_mid_start", "auto_mid_stop"))
 CONTROL_REQUESTS = frozenset(("connect", "disconnect"))
+BACKGROUND_QUOTES = frozenset(("preview", "preview_pair", "chain"))
 ENTRY_MODES = {"市价": "MKT", "限价": "LMT", "中间价（固定限价）": "MID", "中间价（自动追价）": "MID"}
 ROUNDING_MODES = {"四舍五入": "nearest", "向下取整": "floor"}
 CLOSE_TYPES = {"限价止盈（LMT）": "LMT", "止损（STP）": "STP", "止损限价（STP LMT）": "STP LMT",
                "移动止损/止盈（TRAIL）": "TRAIL", "移动限价止损（TRAIL LIMIT）": "TRAIL LIMIT"}
 
 
+class _QuoteRefreshYielded(asyncio.CancelledError):
+    """Unwind an optional quote scan, including its cleanup, between IB requests."""
+
+
 class Worker(threading.Thread):
     def __init__(self, inbox, outbox, history_path=None):
         super().__init__(daemon=True)
         self.inbox, self.outbox, self.broker = inbox, outbox, None
+        self.stop_position_actions = threading.Event()
         self.last_pump_error = 0.0
         self.loop = None
         self.active_job = None
+        self.yield_quote_id = None
+        self.job_started = 0.0
         self.history_path = history_path
         self.auto_mid = None
 
@@ -83,6 +93,27 @@ class Worker(threading.Thread):
     def log(self, message):
         self.outbox.put(("log", str(message), None, None))
 
+    def check_quote_priority(self):
+        if self.yield_quote_id is None or self.active_job is None:
+            return
+        name, context = self.active_job
+        if (name in BACKGROUND_QUOTES and context and context.get("background")
+                and context.get("id") == self.yield_quote_id):
+            raise _QuoteRefreshYielded()
+
+    def order_sent(self, trade):
+        # ib_async emits newOrderEvent after passing the real order to its
+        # client, before TWS acknowledges. WhatIf requests do not emit it.
+        if self.active_job is None:
+            return
+        name, context = self.active_job
+        if name not in ORDER_REQUESTS or not context or "queued_at" not in context:
+            return
+        timing = dict(action=name, order_id=trade.order.orderId, request_id=context.get("id"),
+                      queue_ms=round(1000 * (self.job_started - context["queued_at"])),
+                      worker_ms=round(1000 * (time.monotonic() - self.job_started)))
+        self.outbox.put(("order_sent", timing, None, context))
+
     def request_auto_stop(self, order_id=None):
         if self.auto_mid:
             self.auto_mid.request_stop(order_id)
@@ -109,6 +140,7 @@ class Worker(threading.Thread):
                 name, args = item[:2]
                 context = item[2] if len(item) > 2 else None
                 self.active_job = (name, context)
+                self.job_started = time.monotonic()
                 try:
                     if name == "shutdown":
                         if self.auto_mid:
@@ -117,6 +149,7 @@ class Worker(threading.Thread):
                             self.broker.disconnect()
                         break
                     if name == "connect":
+                        self.stop_position_actions.clear()
                         if self.auto_mid:
                             self.auto_mid.stop(reason="账户重连，停止自动追价")
                         if self.broker:
@@ -129,15 +162,20 @@ class Worker(threading.Thread):
                             try:
                                 from ib_broker import IBBroker
                                 self.broker = IBBroker(self.log, history_path=self.history_path)
+                                self.broker.quote_checkpoint = self.check_quote_priority
+                                self.broker.ib.newOrderEvent += self.order_sent
                             except ImportError as exc:
                                 raise RuntimeError("请先运行 install.bat 安装依赖。") from exc
                         result = self.broker.connect(**args)
                         self.auto_mid = AutoMidManager(self.broker)
                     elif self.broker:
+                        self.check_quote_priority()
                         result = self.execute_broker(name, args)
                     else:
                         raise RuntimeError("请先连接账户。")
                     self.outbox.put((name, result, None, context))
+                except _QuoteRefreshYielded:
+                    self.outbox.put((name, None, None, {**context, "yielded_to_order": True}))
                 except asyncio.CancelledError:
                     self.outbox.put((name, None, "查询已因断开操作取消。", context))
                 except Exception as exc:
@@ -164,6 +202,19 @@ class Worker(threading.Thread):
             self.auto_mid.stop(reason="手动操作/断开连接，停止自动追价；请核对原单")
         elif name in ("preview_modify", "cancel_order"):
             self.auto_mid.stop(args.get("order_id"), "已切换到手动改单/撤单")
+        if name in ("close_selection", "close_symbol_midpoint", "reverse_position"):
+            from position_reverse import close_selection, close_symbol_midpoint, reverse_position
+            account, mode = self.broker.account, self.broker.mode
+            def check_active():
+                if self.stop_position_actions.is_set() or (self.broker.account, self.broker.mode) != (account, mode):
+                    raise ValueError("账户连接已切换或正在关闭，后续委托已停止。")
+            self.broker._position_action_guard = check_active
+            try:
+                action = {"close_selection": close_selection, "close_symbol_midpoint": close_symbol_midpoint,
+                          "reverse_position": reverse_position}[name]
+                return action(self.broker, **args, check_active=check_active)
+            finally:
+                self.broker._position_action_guard = None
         result = getattr(self.broker, "buy" if name == "add_confirm" else name)(**args)
         if config is not None and isinstance(result, dict) and "order_id" in result:
             try:
@@ -179,7 +230,9 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
     def __init__(self, root):
         self.root = root
         self.language = root.ui_language = Language(BASE / "data" / "ui_language.txt")
-        self.visible_log_lines = []
+        self.visible_log_lines = deque(maxlen=1000)
+        self._new_log_lines = 0
+        self._log_paint_pending = False
         self.bean_file = BASE / "data" / "bean_mode.enabled"
         self.bean_mode = self.bean_file.exists()
         self.color_file = BASE / "data" / "green_profit.enabled"
@@ -219,6 +272,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.init_history_ui_state()
         self.snapshot_data, self.positions_by_id = {}, {}
         self.orders_by_id = {}
+        self.order_row_values = {}
         self.edit_order_key = None
         self.chain_offset = 0
         self.chain_center_pending = True
@@ -232,7 +286,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.build()
         self.apply_bean_mode()
         self.clear_session_view("未连接。可先使用离线演示。", bump=False)
-        root.after(100, self.poll)
+        self._poll_after = root.after(100, self.poll)
         root.protocol("WM_DELETE_WINDOW", self.shutdown)
         self.log("离线演示使用虚构资金和行情；IBKR 模拟盘/实盘使用各自账户，切换时清空旧显示。")
 
@@ -259,15 +313,8 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.update_focus_title()
         if getattr(self, "share_window", None) and self.share_window.winfo_exists():
             self.share_window.redraw_card()
-        position = self.log_box.yview()
-        self.log_box.configure(state="normal")
-        self.log_box.delete("1.0", "end")
-        self.log_box.insert("end", "".join(display(self.root, line) for line in self.visible_log_lines))
-        self.log_box.configure(state="disabled")
-        if position[1] >= 0.999:
-            self.log_box.see("end")
-        else:
-            self.log_box.yview_moveto(position[0])
+        self._new_log_lines = len(self.visible_log_lines)
+        self._paint_log(keep_scroll=True)
         if not saved:
             self.status.set("语言已切换，本次偏好未能保存。")
 
@@ -330,6 +377,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         if self.positions_by_id:
             self.render_positions(list(self.positions_by_id.values()))
         if self.history_data:
+            self.history_cards.draw()
             self.render_history(self.history_data)
         if self.share_window and self.share_window.winfo_exists():
             self.share_window.redraw_card()
@@ -449,7 +497,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         conn.grid(row=2, column=0, sticky="ew")
         conn.columnconfigure(9, weight=1)
         self.mode = self.var(next(iter(MODES)))
-        self.host, self.port, self.client_id = self.var("127.0.0.1"), self.var(7496), self.var(31)
+        self.host, self.port, self.client_id = self.var("127.0.0.1"), self.var(7496), self.var(47)
         self.account = self.var("")
         combo = ttk.Combobox(conn, textvariable=self.mode, values=list(MODES), state="readonly", width=22)
         combo.grid(row=0, column=0, padx=3)
@@ -616,6 +664,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         ttk.Label(logbar, textvariable=self.usage_status, wraplength=850).pack(side="left")
         self.log_box = tk.Text(self.log_tab, height=8, font=("Consolas", 9), state="disabled", background="#f2f5f7", relief="flat", wrap="word")
         self.log_box.grid(row=1, column=0, sticky="nsew")
+        self.log_box.bind("<Map>", self._schedule_log_paint)
         scroll = ttk.Scrollbar(self.log_tab, orient="vertical", command=self.log_box.yview)
         scroll.grid(row=1, column=1, sticky="ns")
         self.log_box.configure(yscrollcommand=scroll.set)
@@ -785,7 +834,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
                 or self.has_pending(ORDER_REQUESTS | CONTROL_REQUESTS)):
             return
         selected = self.pos_tree.selection()
-        position = dict(self.positions_by_id.get(selected[0], {})) if selected else {}
+        position = dict(self.selected_position())
         if not position:
             self.status.set("请先在持仓表选择需要卖出的持仓。")
             return
@@ -904,6 +953,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.need_expiries = self.need_classes = self.preview_dirty = self.chain_dirty = False
         self.snapshot_data, self.positions_by_id = {}, {}
         self.orders_by_id = {}
+        self.order_row_values.clear()
         self.order_caption.set("未连接，订单显示已清空；已提交订单仍需在 TWS 管理。")
         self.edit_order_key = None
         self.expiry_symbol = None
@@ -947,18 +997,40 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.audit_event(event or kind, text, level=level or inferred_level, **fields)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         self.logs.append(text)
-        self.logs[:] = self.logs[-1000:]
-        self.log_box.configure(state="normal")
-        line = f'{stamp}  {text}\n'
-        if hasattr(self, "visible_log_lines"):
-            self.visible_log_lines.extend(line.splitlines(keepends=True))
-        self.log_box.insert("end", display(self.root, line))
-        if int(self.log_box.index("end-1c").split(".")[0]) > 1000:
-            self.log_box.delete("1.0", "201.0")
-            if hasattr(self, "visible_log_lines"):
-                del self.visible_log_lines[:200]
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
+        if len(self.logs) > 1000:
+            self.logs.pop(0)
+        lines = f'{stamp}  {text}\n'.splitlines(keepends=True)
+        self.visible_log_lines.extend(lines)
+        self._new_log_lines = min(len(self.visible_log_lines), self._new_log_lines + len(lines))
+        self._schedule_log_paint()
+
+    def _schedule_log_paint(self, *_):
+        if self._new_log_lines and not self._log_paint_pending and self.log_box.winfo_ismapped():
+            self._log_paint_pending = True
+            self.root.after_idle(self._paint_log)
+
+    def _paint_log(self, keep_scroll=False):
+        self._log_paint_pending = False
+        if not self._new_log_lines or not self.log_box.winfo_ismapped():
+            return
+        keep = len(self.visible_log_lines) - self._new_log_lines
+        box = self.log_box
+        position = box.yview() if keep_scroll else ()
+        box.configure(state="normal")
+        if keep:
+            old_lines = int(box.index("end-1c").split(".")[0]) - 1
+            if old_lines > keep:
+                box.delete("1.0", f"{old_lines - keep + 1}.0")
+        else:
+            box.delete("1.0", "end")
+        new_lines = islice(self.visible_log_lines, keep, None)
+        box.insert("end", "".join(display(self.root, line) for line in new_lines))
+        box.configure(state="disabled")
+        if position and position[1] < .999:
+            box.yview_moveto(position[0])
+        else:
+            box.see("end")
+        self._new_log_lines = 0
 
     def report_ui_exception(self, exc_type, exc, tb):
         text = "".join(traceback.format_exception(exc_type, exc, tb))
@@ -1028,6 +1100,8 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
             self.preview_dirty = self.connected
             self.chain_dirty = self.connected and bool(self.expiry.get())
         self.flatten_btn.configure(text=f"平全部 {self.active_symbol} 持仓")
+        if self.mid_flatten_btn is not None:
+            self.mid_flatten_btn.configure(text=f"中间价平全部 {self.active_symbol}")
         self.update_enabled()
 
     def expiry_changed(self, *_):
@@ -1165,6 +1239,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
 
     def disconnect(self):
         if self.connected and not self.has_pending({"disconnect"}):
+            self.worker.stop_position_actions.set()
             request_id = self.active_request
             self.clear_session_view("正在断开；已提交订单不会自动撤销。")
             self.submit("disconnect")
@@ -1218,6 +1293,16 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
             generation = self.request_generations.get(name, 0) + 1
             self.request_generations[name] = context["generation"] = generation
         self.pending_requests[name] = dict(name=name, args=args, context=context, background=background)
+        if name in ORDER_REQUESTS:
+            context["queued_at"] = time.monotonic()
+            active = self.active_job
+            if active and active["background"] and active["name"] in BACKGROUND_QUOTES:
+                self.worker.yield_quote_id = active["context"]["id"]
+            # Wake the existing Tk poll, including a close ticket's 200 ms idle
+            # timer. Keep a single polling chain for the lifetime of the window.
+            if getattr(self, "_poll_after", None) is not None:
+                self.root.after_cancel(self._poll_after)
+                self._poll_after = self.root.after(1, self.poll)
         if not background:
             self.status.set("操作已排队，正在等待当前查询完成。" if self.busy else "正在处理…")
         self.dispatch_pending()
@@ -1247,7 +1332,9 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
             break
 
     def set_request_status(self, name):
-        labels = {"preview_add": "正在核对持仓加仓预览…", "add_confirm": "正在核对并提交加仓委托…", "connect": "正在连接账户…", "disconnect": "正在断开…", "refresh_funds": "正在刷新资金…", "preview": "正在匹配合约并核对资金与行情…", "chain": "正在读取期权链…", "expirations": "正在读取到期日…", "trading_classes": "正在读取交易类别…", "buy": "正在核对并提交买单…", "close": "正在提交平仓单…", "close_all": "正在逐笔平仓…"}
+        labels = {"preview_add": "正在核对持仓加仓预览…", "add_confirm": "正在核对并提交加仓委托…", "connect": "正在连接账户…", "disconnect": "正在断开…", "refresh_funds": "正在刷新资金…", "preview": "正在匹配合约并核对资金与行情…", "chain": "正在读取期权链…", "expirations": "正在读取到期日…", "trading_classes": "正在读取交易类别…", "buy": "正在核对并提交买单…", "close": "正在提交平仓单…", "close_all": "正在逐笔平仓…",
+                  "reverse_position": "正在反手：核对所选持仓、平仓成交和反向开仓…", "close_selection": "正在逐笔平掉所选持仓…",
+                  "close_symbol_midpoint": "正在逐笔提交该标的的中间价平仓单…"}
         if name != "snapshot":
             self.status.set(labels.get(name, "正在处理…"))
 
@@ -1372,18 +1459,21 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
             self.log(f"用户操作：{name} {args}")
             self.submit(name, **args)
 
-    def close_selected(self, percent):
+    def close_selected(self, percent, order_mode="MKT"):
         selected = self.pos_tree.selection()
-        if selected:
+        if selected and (len(selected) > 1 or order_mode == "MID"):
+            extra = {"order_mode": order_mode} if order_mode == "MID" else {}
+            self.mutate("close_selection", items=self.selection_items(), percent=percent, **extra)
+        elif selected:
             position = self.positions_by_id.get(selected[0], {})
             extra = {"protection_id": position["protection_id"]} if position.get("protection_id") else {}
             self.mutate("close", conid=int(selected[0]), percent=percent, **extra)
         else:
             self.status.set("请先在持仓表选择一行。")
 
-    def close_active_symbol(self):
+    def close_active_symbol(self, order_mode="MKT"):
         if not self.pending_symbol:
-            self.mutate("close_all", symbol=self.active_symbol)
+            self.mutate("close_symbol_midpoint" if order_mode == "MID" else "close_all", symbol=self.active_symbol)
 
     def render_snapshot(self, data):
         if not data.get("connected", False):
@@ -1407,10 +1497,13 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.render_orders(data.get("orders", []))
 
     def render_orders(self, orders):
-        selected_orders = self.order_tree.selection()
-        order_view = self.order_tree.yview()
-        self._clear_tree(self.order_tree)
+        tree = self.order_tree
+        old_ids = tree.get_children()
+        existing = set(old_ids)
+        order_view = tree.yview()
         self.orders_by_id = {}
+        previous_values = self.order_row_values
+        self.order_row_values = {}
         choice = self.order_filter.get() if hasattr(self, "order_filter") else "全部"
         rows = [(o, order_display(o)) for o in orders]
         rows.sort(key=lambda pair: (pair[1]["active"], pair[0].get("placed_at") or pair[0].get("observed_at") or 0,
@@ -1422,15 +1515,26 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
             if not order.get("owned", True):
                 key += f'|{order.get("perm_id", 0)}'
             self.orders_by_id[key] = order
-            self.order_tree.insert("", "end", iid=key, values=(order["order_id"], view["contract"], view["side"],
+            values = (order["order_id"], view["contract"], view["side"],
                 order.get("order_type") or "—", order_number_text(order.get("limit_price")),
                 order_parameters_text(order), order.get("tif") or "—", f'{order["filled"]:g} / {order["quantity"]:g}',
                 f'{order["remaining"]:g}', view["status"], order_number_text(order.get("avg_fill_price") or None),
-                view["time"], view["dte"], view["book"], view["last"], view["source"], view["midpoint"]))
-        if selected_orders and selected_orders[0] in self.orders_by_id:
-            self.order_tree.selection_set(selected_orders[0])
-        if order_view:
-            self.order_tree.yview_moveto(order_view[0])
+                view["time"], view["dte"], view["book"], view["last"], view["source"], view["midpoint"])
+            if key not in existing:
+                tree.insert("", len(self.orders_by_id) - 1, iid=key, values=values)
+            elif previous_values.get(key) != values:
+                tree.item(key, values=values)
+            self.order_row_values[key] = values
+        wanted = tuple(self.orders_by_id)
+        if old_ids != wanted:
+            removed = existing.difference(wanted)
+            if removed:
+                tree.delete(*removed)
+            if tree.get_children() != wanted:
+                for index, key in enumerate(wanted):
+                    tree.move(key, "", index)
+            if order_view:
+                tree.yview_moveto(order_view[0])
         self.order_selected()
 
     def render_preview(self, preview):
@@ -1477,9 +1581,9 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         if hasattr(tree, "set_context"):
             tree.set_context(self.chain_rows_by_id, data.get("spot_ref"))
         wanted = {entry["iid"] for entry in entries}
-        for iid in old_ids:
-            if iid not in wanted:
-                tree.delete(iid)
+        removed = [iid for iid in old_ids if iid not in wanted]
+        if removed:
+            tree.delete(*removed)
         selected_strike = self.preview_data["contract"]["strike"] if self.preview_data else None
         existing = set(tree.get_children())
         for index, entry in enumerate(entries):
@@ -1587,10 +1691,9 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
                           and not self.locked and not self.pending_symbol and preview
                           and preview.get("quantity", 0) > 0 and time.time() - preview["created_at"] <= 10)
             button.configure(state="normal" if can_submit else "disabled")
-        for button in self.close_buttons + [self.cancel_btn]:
-            button.configure(state="normal" if ready and not order_pending and not self.locked else "disabled")
-        selected_position = self.pos_tree.selection()
-        position = self.positions_by_id.get(selected_position[0], {}) if selected_position else {}
+        can_manage_orders = ready and not order_pending and not self.locked
+        self.cancel_btn.configure(state="normal" if can_manage_orders else "disabled")
+        position = self.selected_position()
         short_position = position.get("quantity", 0) < 0
         close_ready = bool(ready and not order_pending and not self.locked and position and not short_position
                            and not position.get("close_pending"))
@@ -1602,7 +1705,10 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         visible = close_order_fields(CLOSE_TYPES[self.close_type.get()])
         for field, (_, widget) in self.close_field_widgets.items():
             widget.configure(state=("readonly" if field == "trail_mode" else "normal") if close_ready and field in visible else "disabled")
-        self.flatten_btn.configure(state="normal" if ready and not order_pending and not self.locked and not self.pending_symbol else "disabled")
+        flatten_state = "normal" if ready and not order_pending and not self.locked and not self.pending_symbol else "disabled"
+        self.flatten_btn.configure(state=flatten_state)
+        if self.mid_flatten_btn is not None:
+            self.mid_flatten_btn.configure(state=flatten_state)
         chain_ready = ready and not self.pending_symbol and not self.reference_pending and bool(self.expiry.get()) and bool(self.trading_class.get())
         self.chain_refresh_btn.configure(state="normal" if chain_ready else "disabled")
         self.chain_width_box.configure(state="normal" if self.connected and not self.pending_symbol else "disabled")
@@ -1623,6 +1729,12 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
             self.flex_sync_btn.configure(state="normal" if self.connected and self.session_mode != "DEMO" and not self.flex_busy else "disabled")
 
     def handle_result(self, name, result, error, context):
+        if name == "order_sent":
+            if context and context.get("session") == self.session_epoch and context.get("id") == self.active_request:
+                message = f'订单 #{result["order_id"]} 已在本地提交，等待 TWS 回报。'
+                self.status.set(message)
+                self.log(message, event="order_submitted_locally", **result)
+            return
         if name == "flex_progress":
             self.handle_flex_progress(result, context)
             return
@@ -1632,6 +1744,13 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         if context and context.get("id") == self.active_request:
             self.busy, self.active_request, self.active_job = False, None, None
         if not self.context_is_current(name, context):
+            return
+        if context and (context.get("yielded_to_order") or
+                        (name == "chain" and context.get("background") and not error and self.has_pending(ORDER_REQUESTS))):
+            if name == "chain":
+                self.chain_dirty = True
+            else:
+                self.preview_dirty = True
             return
         if name == "import_flex_reports":
             if not self.finish_flex_import(result, error):
@@ -1803,6 +1922,16 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
             self.status.set("操作已返回，请查看订单状态；已提交不代表已成交。")
             if isinstance(result, dict) and result.get("closed_by_stop"):
                 self.status.set("止损成交已达到本次平仓张数。")
+            elif name in ("buy", "add_confirm", "close", "close_confirm") and isinstance(result, dict) and result.get("order_id"):
+                self.status.set(f'订单 #{result["order_id"]} · {result.get("status") or "待回报"}')
+            if name == "reverse_position":
+                orders = result["entries"]
+                summary = " / ".join(f'{o["local_symbol"]} · {o["quantity"]:g} 张 · {o["status"]}' for o in orders)
+                self.status.set("原仓已平 · " + summary)
+            if name == "close_selection":
+                self.status.set(f"所选平仓委托已返回 {len(result)} 笔，请查看订单状态。")
+            if name == "close_symbol_midpoint":
+                self.status.set(f"中间价平仓已返回 {len(result)} 笔，请查看订单状态。")
             if name == "set_breakeven_stop":
                 if result.get("closed_by_stop"):
                     message = "旧止损已平掉全部持仓。"
@@ -1833,28 +1962,41 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
                     self.notebook.select(self.order_tab)
 
     def poll(self):
+        self._poll_after = None
         if hasattr(self, "usage_status"):
             journal = self.usage_log
-            self.usage_status.set(journal.last_error or ("自动日志：" + str(BASE / "logs") + "\n汇总更新：" + (journal.last_refresh or "初始化中") + " · 每分钟自动更新"))
-        try:
-            while True:
+            status = journal.last_error or ("自动日志：" + str(BASE / "logs") + "\n汇总更新：" + (journal.last_refresh or "初始化中") + " · 每分钟自动更新")
+            if status != self.usage_status.get():
+                self.usage_status.set(status)
+        # Let Tk process input and paint between bursts without reordering results.
+        deadline = time.perf_counter() + .008
+        while True:
+            try:
                 item = self.outbox.get_nowait()
-                name, result, error = item[:3]
-                context = item[3] if len(item) > 3 else None
-                if name == "log":
-                    self.log(result)
-                else:
-                    self.handle_result(name, result, error, context)
-        except queue.Empty:
-            pass
+            except queue.Empty:
+                break
+            name, result, error = item[:3]
+            context = item[3] if len(item) > 3 else None
+            if name == "log":
+                self.log(result)
+            else:
+                self.handle_result(name, result, error, context)
+                if not self.busy and self.pending_requests.keys() & ORDER_REQUESTS:
+                    self.dispatch_pending()
+            if time.perf_counter() >= deadline and not self.outbox.empty():
+                self._poll_after = self.root.after(1, self.poll)
+                return
         self.dispatch_pending()
+        if self.has_pending(ORDER_REQUESTS):
+            self._poll_after = self.root.after(25, self.poll)
+            return
         if getattr(self, "position_close_dialog", None) or getattr(self, "position_add_dialog", None):
             # Give an open close ticket the worker before launching another chain or entry preview.
             self.update_position_controls(self.connected and not self.has_pending(CONTROL_REQUESTS), self.has_pending(ORDER_REQUESTS))
             if self.connected and not self.busy and time.monotonic() - self.last_snapshot >= 2:
                 self.last_snapshot = time.monotonic()
                 self.submit("snapshot", background=True)
-            self.root.after(200, self.poll)
+            self._poll_after = self.root.after(200, self.poll)
             return
         if self.connected and not self.busy:
             now = time.monotonic()
@@ -1888,9 +2030,10 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
                   and (self.chain_dirty or (self.notebook.select() == str(self.chain_tab) and now - self.last_chain >= 1))):
                 self.request_chain(background=True)
         self.update_enabled()
-        self.root.after(100, self.poll)
+        self._poll_after = self.root.after(100, self.poll)
 
     def shutdown(self):
+        self.worker.stop_position_actions.set()
         self.cancel_flex()
         self.worker.request_auto_stop()
         self.pending_requests.clear()

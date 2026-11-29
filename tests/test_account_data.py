@@ -508,6 +508,36 @@ class RequestLifecycleTests(unittest.TestCase):
         self.assertIsNone(result["net_liquidation"])
         self.assertIsNone(result["cash"])
 
+    def test_repeated_fallback_overlaps_both_fresh_downloads_and_requires_both_ends(self):
+        def summary(req_id):
+            for row in usd_rows()[:-1]:
+                self.ib.wrapper.accountSummary(req_id, "DU123", *row)
+            self.ib.wrapper.accountSummaryEnd(req_id)
+
+        def cash(value):
+            self.ib.wrapper.updateAccountValue("$LEDGER-CashBalance", str(value), "USD", "DU123")
+            self.ib.wrapper.accountDownloadEnd("DU123")
+
+        self.ib.summary_script = summary
+        self.ib.cash_script = lambda: cash(700)
+        self.assertEqual(self.service.refresh("DU123")["cash"], 700)
+        # Neither leg can finish until the other request has started.
+        self.service.timeout = .25
+        self.ib.summary_script = lambda _: None
+        def finish_both():
+            cash(140)
+            summary(self.ib.requests[-1][0])
+        self.ib.cash_script = finish_both
+        self.assertEqual(self.service.refresh("DU123")["cash"], 140)
+        self.ib.cash_script = lambda: (summary(self.ib.requests[-1][0]),
+                                       self.ib.wrapper.accountDownloadEnd("OTHER"))
+        rejected = self.service.refresh("DU123")
+        self.assertFalse(rejected["ready"])
+        self.assertIsNone(rejected["cash"])
+        self.assertFalse(self.ib.wrapper._futures)
+        self.assertNotIn("accountSummaryEnd", vars(self.ib.wrapper))
+        self.assertNotIn("accountDownloadEnd", vars(self.ib.wrapper))
+
     def test_wrong_end_marker_times_out_even_if_all_values_present(self):
         def script(req_id):
             for row in usd_rows():

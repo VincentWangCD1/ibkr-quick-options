@@ -516,8 +516,18 @@ class HistoryUiMixin:
         self.submit("import_execution_history", path=path, tz_name=TIMEZONES[self.history_report_timezone.get()])
 
     def render_history(self, data):
+        view_name = self.history_view.get() if hasattr(self, "history_cards") else None
+        same_view = view_name == getattr(self, "_history_view_drawn", None)
+        self._render_history(data, view_name, same_view)
         self.history_data = data
+        self._history_view_drawn = view_name
+
+    def _render_history(self, data, view_name, same_view):
+        previous = self.history_data
         rows = data.get("rows", [])
+        closing = data.get("closing_trades", {})
+        same_fills = (previous is not None and rows == previous.get("rows", [])
+                      and closing == previous.get("closing_trades", {}))
         totals = data.get("totals_by_currency", {})
         parts = []
         for currency, total in sorted(totals.items()):
@@ -532,7 +542,8 @@ class HistoryUiMixin:
             values = [total.get("realized_pnl") for total in totals.values() if total.get("realized_pnl") is not None]
             color = pnl_color(values[0] if len(values) == 1 else None, getattr(self, "green_profit", False), neutral="#315569")
             self.history_pnl_label.configure(background=color)
-            self.history_cards.set_data(rows, data.get("closing_trades", {}))
+            if not same_fills:
+                self.history_cards.set_data(rows, closing)
         coverage = data.get("coverage_label", "只显示已获取或导入的成交。")
         if rows and rows[-1].get("date") and rows[-1].get("time"):
             coverage = f'区间内首笔成交  {rows[-1]["date"]} {rows[-1]["time"]}。 ' + coverage
@@ -548,16 +559,22 @@ class HistoryUiMixin:
             coverage += f'  另有 {len(data["book_entries"])} 行记账记录，可在「记账明细」查看。成交盈亏只汇总带执行编号的成交。'
         self.history_coverage_text = coverage
         self.set_flex_feedback(self.flex_feedback)
-        if hasattr(self, "history_cards") and self.history_view.get() == "卡片":
-            return  # Large YTD reports do not build an invisible table each refresh.
+        if hasattr(self, "history_cards"):
+            if view_name == "卡片":
+                return
+            if view_name == "记账明细":
+                entries = data.get("book_entries", [])
+                self.history_range.set(bounds + f'\n{len(entries)} 行记账记录')
+                if same_view and previous is not None and entries == previous.get("book_entries", []):
+                    return
+            elif same_view and same_fills:
+                return
         tree = self.history_tree
         view = tree.yview()
         self._clear_tree(tree)
         if hasattr(self, "history_cards"):
-            if self.history_view.get() == "记账明细":
+            if view_name == "记账明细":
                 self.history_table_keys = {}
-                entries = data.get("book_entries", [])
-                self.history_range.set(f'{data.get("start_date", "")} 至 {data.get("end_date", "")}\n{len(entries)} 行记账记录')
                 for entry in entries:
                     currency = entry["currency"]
                     tree.insert("", "end", values=(entry["date"] + " " + entry["time"], entry["symbol"],

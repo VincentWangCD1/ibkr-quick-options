@@ -110,6 +110,7 @@ def controller():
     ui.close_confirmation_open = False
     ui.modify_confirmation_open = False
     ui.orders_by_id = {}
+    ui.order_row_values = {}
     ui.edit_order_key = None
     ui.order_caption = Variable("")
     ui.modify_mode, ui.modify_limit = Variable("限价"), Variable("1.5")
@@ -399,6 +400,33 @@ class AppStateTests(unittest.TestCase):
         ui.dispatch_pending()
         self.assertEqual(ui.active_job["name"], "buy")
         self.assertEqual(set(ui.pending_requests), {"refresh_funds"})
+        self.assertEqual(ui.inbox.qsize(), 2)
+
+    def test_queued_trade_yields_automatic_chain_and_sent_notice_keeps_guard(self):
+        ui = controller()
+        ui.busy = False
+        ui.submit("chain", background=True, symbol="SPY", expiry=ui.expiry.get(),
+                  trading_class="SPY", offset=0, limit=40)
+        chain = ui.active_job["context"]
+        ui._poll_after = "idle-poll"
+        self.assertTrue(ui.submit("buy", token="clicked"))
+        ui.root.after_cancel.assert_called_once_with("idle-poll")
+        ui.root.after.assert_called_with(1, ui.poll)
+        ui.outbox = queue.Queue()
+        ui.poll()
+        ui.root.after.assert_called_with(25, ui.poll)
+        self.assertEqual(ui.worker.yield_quote_id, chain["id"])
+        ui.handle_result("chain", None, None, {**chain, "yielded_to_order": True})
+        ui.dispatch_pending()
+        order = ui.active_job["context"]
+        info = dict(order_id=91, action="buy", queue_ms=15, worker_ms=32)
+        ui.handle_result("order_sent", info, None, order)
+        self.assertIn("#91", ui.status.get())
+        self.assertTrue(ui.busy)
+        self.assertFalse(ui.submit("buy", token="clicked"))
+        ui.status.set("other session")
+        ui.handle_result("order_sent", info, None, {**order, "session": -1})
+        self.assertEqual(ui.status.get(), "other session")
         self.assertEqual(ui.inbox.qsize(), 2)
 
     def test_disconnect_clears_pending_actions_and_invalidates_active_read_immediately(self):

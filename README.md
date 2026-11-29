@@ -1,6 +1,6 @@
 # IBKR 快捷期权 · Quick Options
 
-**VincentWangCD** · Windows · v1.15.2
+**VincentWangCD** · Windows · v1.16.2
 
 面向盈透证券的美股与指数期权交易和复盘工具，支持通过 TWS / IB Gateway 管理委托和持仓，通过 Flex 核对历史成交。
 
@@ -39,13 +39,19 @@ A Windows desktop tool for US equity and index options on Interactive Brokers. U
 ## 常用操作
 
 - **开仓和加仓**　在期权链选择标的、到期日、交易类别和 Call / Put。「找档预算」可选可开仓资金的比例或固定美元金额。点击「按预算找档」查看合约、盘口、张数和费用，点击左侧比例按钮恢复普通选档。持仓页的「＋ 加仓」支持按张数、金额和原始本金比例。
-- **快捷平仓**　持仓页的 25%、50%、100% 按钮直接提交。当按钮写着「撤止损并平」，工具会撤该合约的保护单，等待回报、核对持仓后提交。右键市价、限价或中间价平仓时可先预览，再点一次确认。若部分平仓，或撤单后平仓未成功，请核对余仓并重新设置需要的保护。
+- **快捷平仓**　持仓页有两排快捷平仓按钮。上排按市价平仓，下排按固定中间价平仓，均可对所选持仓逐笔平 25%、50% 或 100%。「中间价平全部」处理按钮上所示标的的全部期权持仓。每份合约以各自买一和卖一的均价挂限价单，按有效报价档位取整，多头卖出向上取整，空头买回向下取整。点击即提交，成交要等市场撮合。若该合约挂有本工具可撤的保护止损，快捷平仓会先撤止损，核对撤单期间的成交和剩余持仓，再提交仍需平掉的张数。未成交或只平掉部分持仓时，可按需要为余仓重新设置止损。右键菜单也可预览市价、限价或中间价平仓，再点确认。
 - **止损**　成本倍数 1 为每份持仓成本，1.5 为成本的 1.5 倍。「亏损止损」内有 10% 到 70% 七档，点击某档即可为所选买方持仓全量挂出 DAY 止损。触发价为成本 ×（1 − 所选比例），向上对齐有效报价档，设置时核对当前买一。买一须高于新止损触发价。止损触发后按市价执行，实际成交可能偏离触发价。[IBKR 止损单说明](https://www.interactivebrokers.com/support/faq/content/37137174)
   例如成本 0.10、最小报价单位 0.01 时，10% 仅一档，30% 为三档。更便宜的合约可能因取整而无法表达 10%；工具会提示。
 - **账户当日盈亏**　金额取自 TWS 的账户级当日盈亏，币种为账户基础币种。百分比以「当前净清算值 − 当日盈亏」估算期初净值。出入金、净值更新时间与 TWS 重置时间都可能影响对账。未收到数据时显示「—」。[IBKR 盈亏数据说明](https://www.interactivebrokers.com/docs/tws-api/doc/accounts/pnl)
 - **成交复盘**　在「成交记录 / 盈亏」选预设范围或自定义起止日。列表按显示时区筛选，区间已实现盈亏按币种汇总。分批成交显示按张数加权的均价，可展开核对明细。顶部列出区间首笔成交，卡片上分别标出成交时间和期权到期日。
 - **分享收益图**　点平仓行的「分享收益图」，可预览并导出竖版 PNG。上方显示工具版本，收益率下方是盈亏金额，买卖两行显示本次配对张数、均价和时间。点眼睛可隐藏金额、单价和张数，导出的图片与预览一致。
 - **欢乐豆模式和本地记录**　欢乐豆模式隐藏账户与盈亏金额，持仓保留盈亏百分比。分享图不含账户编号，离线演示图会标明「离线演示」。`data/` 保存本机成交与设置，`logs/` 保存使用日志、周报和月报。
+
+### 一键反手与持仓多选
+
+在「持仓 / 平仓」选中买入的 Call 或 Put，点击市价平仓旁的 **一键反手**。工具先确认旧仓平掉，再用当时的行情选同一标的、到期日、交易类别的另一侧合约。例如，按平值买入 Call 后，即使标的上涨，反手也会买入此时的平值 Put。新版能从成交记录识别开仓档位。对旧版、TWS 或混合档位的持仓，工具按反手时原仓的实值、平值或虚值档位镜像选约。
+
+在持仓行或表格下方的空白处按住鼠标左键，拖出选框，松开后会保留框中的持仓。按住 **Ctrl** 拖动可追加一组。也可以用 **Ctrl + 单击** 逐笔选择，或用 **Shift + 单击** 选择连续行。25%、50%、100% 平仓按钮对每笔所选持仓分别生效，卖方持仓也可买回。反手只接受买方持仓，可选一笔或多笔。所有所选原仓确认平掉后，工具读取券商最新可开仓资金，乘主界面所选比例，再按所选笔数等分。每笔在分配的预算内扣除滑点、费用预留后向下取整。平仓沿用原有保护单撤单与成交核对。若任一笔平仓未确认、预算不足一张或中途断线，后续委托停止，已提交的委托可在订单页核对。
 
 ### 持仓已有止损时
 
@@ -94,13 +100,19 @@ Click **English** in the top-right corner to switch the running tool to English.
 ## Use the tool
 
 - **Entry.** Choose the symbol, expiry, trading class and Call/Put. Use a percentage of available opening funds or a fixed USD budget in **Strike budget**, then **Find by budget** to locate a contract. Review bid/ask, quantity and terms before submitting. Clicking a percentage preset exits budget search.
-- **Positions.** Direction arrows indicate exposure to the underlying. Use **＋ Add…** to add by quantity, USD amount or a percentage of initial capital. The 25%, 50% and 100% toolbar exits submit immediately. If the button says **Cancel stop and close**, it cancels only the identified protection for that contract, waits for the broker, rechecks the holding, then submits the exit. The context menu opens a preview with one confirmation. After a partial exit or an unsuccessful replacement, check the remaining position and reset protection as needed.
+- **Positions.** Direction arrows indicate exposure to the underlying. Use **＋ Add…** to add by quantity, USD amount or a percentage of initial capital. The top row offers market closes. The row below submits fixed midpoint limits for 25%, 50% or 100% of each selected position. **Mid close all** targets every option position on the symbol shown on the button. Each limit uses that contract’s current bid/ask midpoint, rounded up to a valid tick for sells or down for buys. The order can remain open until the market reaches its price. If the button says **Cancel stop and close**, it cancels only the identified protection for that contract, waits for the broker, rechecks the holding, then submits the exit. The context menu opens a preview with one confirmation. After a partial exit or an unsuccessful replacement, check the remaining position and reset protection as needed.
 - **Stops.** A cost multiple of 1 uses the per-unit entry cost, 1.5 uses 150% of cost. The loss menu offers 10% to 70% in ten-point steps. Choosing a preset requests a DAY stop for the entire selected long position. The trigger is cost × (1 − loss fraction), rounded up to a valid tick. The current bid must be above the proposed stop trigger. Stop execution can differ from the trigger price. [IBKR stop orders](https://www.interactivebrokers.com/support/faq/content/37137174)
   For a 0.10 entry and a 0.01 minimum tick, 10% is one tick and 30% is three. The tool flags a preset that rounds back to entry.
 - **Account daily P&L.** Uses TWS account-level daily P&L in the account's base currency. The displayed percentage estimates starting equity as current net liquidation minus daily P&L. Cash transfers, stale values and TWS reset times can affect comparison with a statement. An unavailable figure is displayed as a dash. [IBKR P&L API](https://www.interactivebrokers.com/docs/tws-api/doc/accounts/pnl)
 - **Execution history.** Choose a preset or enter a start and end date. The display timezone determines which fills fall in the range. Realized P&L is summed per currency. Expand an order to inspect partial fills. The summary identifies the first visible fill. Cards label the fill timestamp and the option expiry separately.
 - **Share cards.** Open a closing order’s share card to preview or save a portrait PNG. It includes the app version, the return percentage above the realized amount, and the matched quantity, price and time on each available leg. Use the eye button to hide amounts, prices and quantities in both the preview and the saved image.
 - **Privacy.** **Happy Beans** masks account and P&L amounts. Share images omit account identifiers. The demo marks its images. The tool stores execution history in `data/` and usage logs and periodic summaries in `logs/`.
+
+### Reverse a position or select several positions
+
+In **Positions / Close**, select a long call or put and click **Reverse** beside the market close button. After the original position closes, the app selects the opposite option on the same underlying, expiration and trading class using a fresh underlying price. A call bought at the money reverses into a put that is at the money at the time of reversal. If the original strike selection is unknown or the position combines different entry depths, the app mirrors its current moneyness and depth.
+
+Drag with the left mouse button from a position or the blank area below to select the rows inside the box. Hold **Ctrl** while dragging to add a group. **Ctrl + click** selects individual rows and **Shift + click** selects a range. The 25%, 50% and 100% close buttons apply to each selected position, including short positions. Reverse accepts one or more long positions. Once all selected positions are confirmed flat, the app applies the main screen’s percentage once to the broker’s refreshed available cash and splits that budget equally across the selections. Each order rounds down with room for fees and slippage. Closing uses the existing protective-stop cancellation and fill checks. If a close remains unconfirmed, a budget cannot cover one contract, or the connection drops, the sequence stops. Check the Orders tab for orders already submitted.
 
 ### Trading while a stop is working
 

@@ -30,6 +30,10 @@ from market_runtime import (expired_selection_reason, refresh_execution_calendar
                             pin_quote_contract, pinned_quote_ids, reset_quote_stream,
                             release_quote_stream)
 
+# IB tick types for bid, ask and last, including their delayed display variants.
+_DISPLAY_SIDE = {0: 1, 1: 1, 3: 2, 2: 2, 4: 4,
+                 66: 1, 69: 1, 67: 2, 70: 2, 68: 4}
+
 
 class BrokerError(RuntimeError):
     pass
@@ -40,6 +44,7 @@ class BudgetScanPending(BrokerError):
 
 
 class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, PositionBrokerMixin):
+    quote_checkpoint = None
     TOKEN_TTL = 10.0
     QUOTE_TTL = 10.0
     ORDER_PREFIX = "QOPT1:"
@@ -122,6 +127,8 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
             raise BrokerError("尚未连接并验证 IBKR 账户。")
         if self._uncertain:
             raise BrokerError("上笔请求结果不明确，已锁定发单。请先在 TWS 核对订单/成交，再断开并重新连接；不要直接重复下单。")
+        if self.quote_checkpoint:
+            self.quote_checkpoint()
 
     def connect(self, mode="PAPER", host="127.0.0.1", port=7497,
                 client_id=31, account="", live_ack=""):
@@ -483,8 +490,7 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
                         price = t.bid if side == 1 else t.ask
                         if side in times and self._finite(price, positive=True) and self._finite(tick.size, positive=True):
                             times[side] = now
-                    side = {0: 1, 1: 1, 3: 2, 2: 2, 4: 4,
-                            66: 1, 69: 1, 67: 2, 70: 2, 68: 4}.get(tick.tickType)
+                    side = _DISPLAY_SIDE.get(tick.tickType)
                     if side is not None:
                         display[side] = now
                         display["tick"] = now
@@ -692,6 +698,8 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
         offset = state.get("offset", 0) if state.get("first") == first and state.get("cash") == cash else 0
         state.update(first=first, cash=cash, offset=0)
         for start in range(offset, len(ranks), 12):
+            if self.quote_checkpoint:
+                self.quote_checkpoint()
             if start >= offset + 36:
                 state["offset"] = start
                 raise BudgetScanPending(f"已查到虚值第 {ranks[start-1][0]} 档，继续向外查找…")
@@ -742,10 +750,13 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
             spot, spot_source, spot_estimated = None, "指定行权价，无需标的价选档", False
         else:
             spot, spot_source, spot_estimated = self._selection_spot(symbol)
+        if source := settings.get("mirror_source"):
+            settings["moneyness"], settings["depth"] = self.reverse_current_band(source, spot)
         if settings.get("selection_mode") == "budget":
             detail, rank = self._budget_contract(detail_list, spot, right, settings)
             result = self._preview_open_contract(self._execution_detail(detail), settings, spot, spot_source, spot_estimated)
             result["budget_rank"] = rank
+            self._tokens[result["token"]][0]["budget_rank"] = rank
             return result
         strike = select_settings_strike([d.contract.strike for d in detail_list], spot, right, settings)
         candidates = [d for d in detail_list if d.contract.strike == strike]
@@ -1002,6 +1013,73 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
                 and p.contract.currency == "USD" and str(p.contract.multiplier) == "100"
                 and (p.position != 0 if include_short else p.position > 0)]
 
+    def reverse_entry_band(self, conid, quantity):
+        from position_reverse import held_band
+        rows = self._get_history_store().contract_executions(self.account, self.mode, conid)
+        return held_band(rows, quantity)
+
+    def reverse_current_band(self, source, spot):
+        from position_reverse import strike_band
+        details = self._contracts(source["symbol"], source["expiry"], source["right"], source["trading_class"])
+        return strike_band([d.contract.strike for d in details], spot, source["right"], source["strike"])
+
+    def check_reverse_entry(self, conid):
+        if self._opening_blocked(conid):
+            raise BrokerError("账户中有阻止反向开仓的未完成委托。")
+
+    def confirm_reverse_flat(self, conids):
+        if any(p.contract.conId in conids for p in self._position_records(fresh=True, include_short=True)):
+            raise BrokerError("所选原仓尚未全部归零。")
+
+    def reverse_refresh_cash(self):
+        return self._sync_cash(force=True)
+
+    def wait_reverse_entry(self, order, check_active):
+        trade = self._reverse_trade(order["conid"], order)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            check_active()
+            self._require()
+            if trade.orderStatus.status in ("Inactive", "Cancelled", "ApiCancelled"):
+                raise BrokerError("上一笔反向开仓委托已结束，请核对成交。")
+            if trade.orderStatus.status == "Filled" and trade.orderStatus.filled == order["quantity"]:
+                self._sync_cash(force=True)
+                if not self._debit_reserve:
+                    return
+            self.ib.sleep(.2)
+        raise BrokerError("上一笔反向开仓的成交或资金扣款尚未确认。")
+
+    def _reverse_trade(self, conid, order):
+        matches = [t for t in self.ib.trades()
+                   if t.contract.conId == conid and t.order.account == self.account and self._ours(t)
+                   and t.order.orderId == order.get("order_id") and t.order.orderRef == order.get("order_ref")]
+        if len(matches) != 1:
+            raise BrokerError("无法唯一核对本次委托。")
+        return matches[0]
+
+    def wait_reverse_flat(self, conid, order, check_active):
+        def flat():
+            return not any(p.contract.conId == conid for p in self._position_records(fresh=True, include_short=True))
+
+        check_active()
+        if order.get("closed_by_stop") and order.get("filled_by_stop", 0) > 0 and flat():
+            return
+        trade = self._reverse_trade(conid, order)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            check_active()
+            self._require()
+            status = trade.orderStatus
+            if status.status in ("Inactive", "Cancelled", "ApiCancelled"):
+                raise BrokerError(f"平仓委托状态 {status.status}。")
+            if status.status == "Filled" and status.remaining == 0 and status.filled == order["quantity"]:
+                fills = self._latest_close_fills([f for f in trade.fills
+                                                  if f.execution.execId and self._matching_close_fill(trade, f)])
+                if sum(f.execution.shares for f in fills.values()) == status.filled and flat():
+                    return
+            self.ib.sleep(.2)
+        raise BrokerError("平仓确认超时；请在订单页核对剩余委托和成交。")
+
     def positions(self):
         return self._position_rows()
 
@@ -1055,13 +1133,28 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
             return
         raise BrokerError("上一笔平仓的完整成交及持仓扣减尚未确认；已尝试重新同步。请点击刷新持仓或到订单页核对，避免重复平仓变成反向开仓。")
 
-    def close_all(self, symbol=None):
+    def _positions_for_symbol(self, symbol):
         self._require()
         if not symbol:
             raise BrokerError("请明确选择要全部平仓的标的。")
         symbol = normalize_symbol(symbol)
         canonical = self._underlyings[symbol].symbol if symbol in self._underlyings else symbol
-        targets = [p for p in self._position_records(fresh=True, include_short=True) if p.contract.symbol == canonical]
+        return [p for p in self._position_records(fresh=True, include_short=True) if p.contract.symbol == canonical]
+
+    def symbol_close_items(self, symbol):
+        targets = self._positions_for_symbol(symbol)
+        orders = self._open_orders()
+        items = []
+        for p in targets:
+            conid = p.contract.conId
+            active = [trade for trade in orders if trade.contract.conId == conid]
+            owned_stops = self._covered_stops(active, p.position) and all(self._ours(trade) for trade in active)
+            items.append(dict(conid=conid, quantity=p.position,
+                              protection_id=self._protection_ids(active) if owned_stops else None))
+        return items
+
+    def close_all(self, symbol=None):
+        targets = self._positions_for_symbol(symbol)
         results = []
         for p in targets:
             try:
@@ -1109,8 +1202,11 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
         if not custom_exit and (plan.get("session_kind", "extended" if plan["outside_rth"] else "regular") != session.kind or plan["outside_rth"] != session.outside_rth
                 or plan["route"] != contract.exchange):
             raise BrokerError("交易时段或路由已变化，请重新匹配后发单。")
+        from position_reverse import opening_band
+        band = opening_band(settings or {}, plan) if action == "BUY" else None
+        entry_marker = f"{band[0]}{band[1]}:" if band else ""
         common = dict(account=self.account, tif="DAY", outsideRth=plan["outside_rth"],
-                      transmit=True, orderRef=self.ORDER_PREFIX + uuid.uuid4().hex[:16])
+                      transmit=True, orderRef=self.ORDER_PREFIX + entry_marker + uuid.uuid4().hex[:16])
         if custom_exit:
             pass  # Exact user-selected fields; never convert a stop into a market order.
         elif plan["order_type"] == "LMT":
@@ -1214,6 +1310,8 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
                 raise BrokerError("预检期间买一价已低于平仓限价，请刷新后重试；尚未发单。")
         self._tokens.clear()
         getattr(self, "_close_tokens", {}).clear()
+        if getattr(self, "_position_action_guard", None):
+            self._position_action_guard()
         # There is deliberately no retry after this line. A socket exception
         # may occur after the server received the order.
         try:

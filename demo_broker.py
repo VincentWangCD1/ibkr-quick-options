@@ -252,6 +252,40 @@ class DemoBroker:
         settings.update(selection_mode="strike")
         return self._preview_contract(settings, info)
 
+    def reverse_entry_band(self, conid, quantity):
+        from position_reverse import held_band
+        rows = self._history.contract_executions(self.account, self.mode, conid, self._history_session)
+        return held_band(rows, quantity)
+
+    def reverse_current_band(self, source, spot):
+        from position_reverse import strike_band
+        symbol = source["symbol"]
+        return strike_band(self._strikes(symbol), spot, source["right"], source["strike"])
+
+    def check_reverse_entry(self, conid):
+        if self._entry_blocked(conid):
+            raise ValidationError("账户中有阻止反向开仓的未完成委托。")
+
+    def confirm_reverse_flat(self, conids):
+        if conids.intersection(self._positions):
+            raise ValidationError("所选原仓尚未全部归零。")
+
+    def reverse_refresh_cash(self):
+        self._require_connected()
+        return float(self._available_cash())
+
+    def wait_reverse_entry(self, order, check_active):
+        check_active()
+        if order["status"].split()[0] != "Filled" or order["remaining"]:
+            raise ValidationError("上一笔反向开仓的成交或资金扣款尚未确认。")
+
+    def wait_reverse_flat(self, conid, order, check_active):
+        check_active()
+        self.pump()
+        if (order.get("status", "").split()[0] != "Filled" or order.get("remaining") != 0
+                or order["filled"] != order["quantity"] or conid in self._positions):
+            raise ValidationError("平仓成交或持仓归零尚未确认。")
+
     def preview(self, settings):
         return self._preview_contract(settings)
 
@@ -277,7 +311,10 @@ class DemoBroker:
             else:
                 raise ValidationError("所选预算不足以购买任一有效虚值档的一张合约（含费）。")
         else:
-            strike = select_settings_strike(self._strikes(symbol), self._spot(symbol), right, settings)
+            selection_spot = self._spot(symbol)
+            if source := settings.get("mirror_source"):
+                settings["moneyness"], settings["depth"] = self.reverse_current_band(source, selection_spot)
+            strike = select_settings_strike(self._strikes(symbol), selection_spot, right, settings)
         spot, bid, ask = self._quote(strike, right, symbol)
         expiry = settings["expiry"]
         contract = self._contract(symbol, expiry, right, strike, settings.get("trading_class", ""))
@@ -352,6 +389,8 @@ class DemoBroker:
                  "stop_price": None, "trail_mode": None, "trail_value": None, "limit_offset": None,
                  "tif": "DAY", "outside_rth": False, "modifiable": action == "BUY", "owned": True,
                  "opens_short": action == "SELL"}
+        from position_reverse import opening_band
+        order["entry_band"] = opening_band(settings, preview)
         state = {"order": order, "contract": deepcopy(contract), "conid": contract["conid"],
                  "reserved": reserved, "fees": decimal_value(preview["fee_reserve"]),
                  "slippage_pct": settings.get("slippage_pct", 5),
@@ -460,7 +499,7 @@ class DemoBroker:
                 ("conid", "symbol", "local_symbol", "expiry", "right", "strike", "multiplier")},
             sec_type="OPT", currency="USD", action=order["action"], quantity=float(quantity), price=float(price),
             commission=float(commission), commission_currency="USD", realized_pnl=float(realized_pnl),
-            pnl_currency="USD", source="DEMO"))
+            pnl_currency="USD", source="DEMO", entry_band=order.get("entry_band")))
         self._flush_history()
 
     def _flush_history(self):
@@ -910,6 +949,14 @@ class DemoBroker:
         self._previews.clear()
         self._record_fill(order, state["contract"], quantity, bid, quantity, realized)
         self.log(f"[离线演示] {kind} 卖单 {order['order_id']} 已模拟成交 {quantity} 张 @ {bid}；手续费按 $1/张。")
+
+    def symbol_close_items(self, symbol):
+        self._require_connected()
+        if not symbol:
+            raise ValidationError("请明确选择要全部平仓的标的。")
+        symbol = normalize_symbol(symbol)
+        return [dict(conid=p["conid"], quantity=p["quantity"], protection_id=p.get("protection_id"))
+                for p in self.positions() if p["symbol"] == symbol]
 
     def close_all(self, symbol=None):
         self._require_connected()

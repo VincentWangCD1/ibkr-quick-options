@@ -204,7 +204,8 @@ class MarketDataMixin:
                 from spot_reference import SpotReference
                 self._spot_reference = SpotReference(self.ib, self._subscribe, getattr(self, "log", lambda _: None),
                                                      historical_timeout=6, retry_seconds=300,
-                                                     resolve_underlying=self._underlying)
+                                                     resolve_underlying=self._underlying,
+                                                     checkpoint=getattr(self, "quote_checkpoint", None))
             reference = self._spot_reference.get(underlying, self._price_times)
             self._spot_reference_meta = reference
             if reference.get("spot") is not None:
@@ -321,10 +322,13 @@ class MarketDataMixin:
         # Retain ownership of pinned old rows so they can be released after
         # preview use expires, instead of slowly leaking subscriptions.
         self._chain_stream_ids = active | (previous & pinned)
-        rows = [{"strike": strike,
-                 "call": self._display_leg(by_right["call"].get(strike), strike in watched),
-                 "put": self._display_leg(by_right["put"].get(strike), strike in watched)}
-                for strike in strikes]
+        rows = []
+        for i, strike in enumerate(strikes):
+            if i % 32 == 0:
+                self._require()
+            rows.append({"strike": strike,
+                         "call": self._display_leg(by_right["call"].get(strike), strike in watched),
+                         "put": self._display_leg(by_right["put"].get(strike), strike in watched)})
         return {"symbol": symbol, "expiry": expiry, "trading_class": trading_class,
                 "classes": self.trading_classes(symbol, expiry), "spot": spot,
                 "spot_kind": spot_kind, "spot_ref": reference, "rows": rows, "offset": offset,

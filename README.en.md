@@ -1,6 +1,6 @@
 # IBKR Quick Options
 
-**VincentWangCD** · Windows · v1.15.2 · [中文使用说明](README.md#中文使用说明)
+**VincentWangCD** · Windows · v1.16.2 · [中文使用说明](README.md#中文使用说明)
 
 A bilingual Windows desktop tool for US equity and index options on Interactive Brokers. Browse option chains, size entries by budget, manage positions through TWS or IB Gateway, and review execution history with IBKR Flex. The trading workflow supports standard USD options with a 100 multiplier.
 
@@ -25,13 +25,19 @@ Click **English** in the top-right corner to switch the running tool to English.
 ## Use the tool
 
 - **Entry.** Choose the symbol, expiry, trading class and Call/Put. Use a percentage of available opening funds or a fixed USD budget in **Strike budget**, then **Find by budget** to locate a contract. Review bid/ask, quantity and terms before submitting. Clicking a percentage preset exits budget search.
-- **Positions.** Direction arrows indicate exposure to the underlying. Use **＋ Add…** to add by quantity, USD amount or a percentage of initial capital. The 25%, 50% and 100% toolbar exits submit immediately. If the button says **Cancel stop and close**, it cancels only the identified protection for that contract, waits for the broker, rechecks the holding, then submits the exit. The context menu opens a preview with one confirmation. After a partial exit or an unsuccessful replacement, check the remaining position and reset protection as needed.
+- **Positions.** Direction arrows indicate exposure to the underlying. Use **＋ Add…** to add by quantity, USD amount or a percentage of initial capital. The top row offers market closes. The row below submits fixed midpoint limits for 25%, 50% or 100% of each selected position. **Mid close all** targets every option position on the symbol shown on the button. Each limit uses that contract’s current bid/ask midpoint, rounded up to a valid tick for sells or down for buys. A limit order can remain open while it waits for a fill. When the app can cancel its protective stops on a contract, it cancels them first, checks for intervening fills, and submits only the quantity still needed. If the exit is pending or leaves a partial position, check the remaining position and reset protection as needed. The context menu also offers a preview before submission.
 - **Stops.** A cost multiple of 1 uses the per-unit entry cost, 1.5 uses 150% of cost. The loss menu offers 10% to 70% in ten-point steps. Choosing a preset requests a DAY stop for the entire selected long position. The trigger is cost × (1 − loss fraction), rounded up to a valid tick. The current bid must be above the proposed stop trigger. Stop execution can differ from the trigger price. [IBKR stop orders](https://www.interactivebrokers.com/support/faq/content/37137174)
   For a 0.10 entry and a 0.01 minimum tick, 10% is one tick and 30% is three. The tool flags a preset that rounds back to entry.
 - **Account daily P&L.** Uses TWS account-level daily P&L in the account's base currency. The displayed percentage estimates starting equity as current net liquidation minus daily P&L. Cash transfers, stale values and TWS reset times can affect comparison with a statement. An unavailable figure is displayed as a dash. [IBKR P&L API](https://www.interactivebrokers.com/docs/tws-api/doc/accounts/pnl)
 - **Execution history.** Choose a preset or enter a start and end date. The display timezone determines which fills fall in the range. Realized P&L is summed per currency. Expand an order to inspect partial fills. The summary identifies the first visible fill. Cards label the fill timestamp and the option expiry separately.
 - **Share cards.** Open a closing order’s share card to preview or save a portrait PNG. It includes the app version, the return percentage above the realized amount, and the matched quantity, price and time on each available leg. Use the eye button to hide amounts, prices and quantities in both the preview and the saved image.
 - **Privacy.** **Happy Beans** masks account and P&L amounts. Share images omit account identifiers. The demo marks its images. The tool stores execution history in `data/` and usage logs and periodic summaries in `logs/`.
+
+### Reverse a position or select several positions
+
+In **Positions / Close**, select a long call or put and click **Reverse** beside the market close button. After the original position closes, the app selects the opposite option on the same underlying, expiration and trading class using a fresh underlying price. A call bought at the money reverses into a put that is at the money at the time of reversal. If the original strike selection is unknown or the position combines different entry depths, the app mirrors its current moneyness and depth.
+
+Drag with the left mouse button from a position or the blank area below to select the rows inside the box. Hold **Ctrl** while dragging to add a group. **Ctrl + click** selects individual rows and **Shift + click** selects a range. The 25%, 50% and 100% close buttons apply to each selected position, including short positions. Reverse accepts one or more long positions. Once all selected positions are confirmed flat, the app applies the main screen’s percentage once to the broker’s refreshed available cash and splits that budget equally across the selections. Each order rounds down with room for fees and slippage. Closing uses the existing protective-stop cancellation and fill checks. If a close remains unconfirmed, a budget cannot cover one contract, or the connection drops, the sequence stops. Check the Orders tab for orders already submitted.
 
 ### Trading while a stop is working
 

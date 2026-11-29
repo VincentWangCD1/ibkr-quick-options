@@ -155,6 +155,8 @@ class UsageLogTests(unittest.TestCase):
         ui = controller()
         ui.usage_log, ui.log_box = Mock(), Mock()
         ui.log_box.index.return_value = '1.0'
+        ui.visible_log_lines = []
+        ui._new_log_lines, ui._log_paint_pending = 0, False
         ui.logs = ['old'] * 1000
         App.log(ui, 'token=secret U12345678')
         self.assertEqual(len(ui.logs), 1000)

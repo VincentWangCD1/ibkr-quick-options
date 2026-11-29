@@ -1,7 +1,7 @@
 """Tk presentation adapters. Widgets keep their source text across language switches."""
 import tkinter as tk
 from tkinter import ttk
-from tkinter.ttk import Entry, Frame, Scale, Scrollbar, Separator, Style
+from tkinter.ttk import Frame, Scale, Scrollbar, Separator, Style
 
 from ui_language import display, language_of
 
@@ -53,11 +53,27 @@ class _Caption:
         super().destroy()
 
 
+class _ControlOptions:
+    """Keep polling live state without invalidating Tk layout on identical writes."""
+    def configure(self, cnf=None, **kw):
+        if cnf is None and kw and kw.keys() <= {"state", "text"}:
+            kw = {key: value for key, value in kw.items() if str(self.cget(key)) != value}
+            if not kw:
+                return
+        return super().configure(cnf, **kw)
+
+    config = configure
+
+
+class Entry(_ControlOptions, ttk.Entry):
+    pass
+
+
 class Label(_Caption, ttk.Label):
     pass
 
 
-class Button(_Caption, ttk.Button):
+class Button(_Caption, _ControlOptions, ttk.Button):
     pass
 
 
@@ -65,7 +81,7 @@ class Checkbutton(_Caption, ttk.Checkbutton):
     pass
 
 
-class Menubutton(_Caption, ttk.Menubutton):
+class Menubutton(_Caption, _ControlOptions, ttk.Menubutton):
     pass
 
 
@@ -81,7 +97,7 @@ class ClassicLabel(_Caption, tk.Label):
     pass
 
 
-class Combobox(ttk.Combobox):
+class Combobox(_ControlOptions, ttk.Combobox):
     """Bind the standard Tk editor to a display variable, not to translated order keys."""
     def __init__(self, master=None, **kw):
         self._model = kw.pop("textvariable", None)

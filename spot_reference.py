@@ -166,13 +166,14 @@ class SpotReference:
     provider never authorizes an order or substitutes option bid/ask prices.
     """
     def __init__(self, ib, subscribe, log=lambda message: None, *, quote_ttl=10,
-                 retry_seconds=60, historical_timeout=12, now=None, resolve_underlying=None):
+                 retry_seconds=60, historical_timeout=12, now=None, resolve_underlying=None, checkpoint=None):
         self.ib, self.subscribe, self.log = ib, subscribe, log
         self.quote_ttl = quote_ttl
         self.retry_seconds = retry_seconds
         self.historical_timeout = historical_timeout
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.resolve_underlying = resolve_underlying
+        self.checkpoint = checkpoint
         self._daily = {}
         self._es_contracts = {}
         self._reference_contracts = {}
@@ -198,6 +199,8 @@ class SpotReference:
         previous = self._failures.get(key)
         if previous and time.monotonic() < previous[0]:
             raise ReferenceError(previous[1])
+        if self.checkpoint:
+            self.checkpoint()
         try:
             result = loader()
         except Exception as exc:
@@ -209,6 +212,8 @@ class SpotReference:
         return result
 
     def _history(self, contract, end, duration, size, rth):
+        if self.checkpoint:
+            self.checkpoint()
         bars = self.ib.reqHistoricalData(
             contract, endDateTime=end, durationStr=duration, barSizeSetting=size,
             whatToShow="TRADES", useRTH=rth, formatDate=2,

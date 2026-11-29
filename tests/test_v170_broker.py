@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from ib_async import LimitOrder, StopOrder, Trade, OrderStatus, Execution, Fill, CommissionReport
 from ib_broker import BrokerError
+from position_reverse import close_selection, close_symbol_midpoint
 import tests.test_v160_broker as fixtures
 
 
@@ -190,6 +191,41 @@ class BrokerV170Tests(unittest.TestCase):
                     self.holding(3)
                 self.b.ib.cancelOrder.side_effect = cancel
                 self.assertEqual(self.b.close(123, percent, protection_id=70)["quantity"], expected)
+
+    def test_quick_midpoint_reconciles_stop_fill_and_sends_remaining_at_original_mid(self):
+        stop = self.attach_protective_stop()
+        self.b._quote.return_value = {"bid": 1.00, "ask": 1.05}
+        def cancel(order):
+            self.assertIs(order, stop.order)
+            self.b.ib.placeOrder.assert_not_called()
+            fill = self.execution(1)
+            stop.orderStatus.status, stop.orderStatus.filled = "Cancelled", 1
+            stop.fills = self.b.ib.reqExecutions.return_value = [fill]
+            self.holding(3)
+            self.b._quote.return_value = {"bid": 1.01, "ask": 1.09}
+        self.b.ib.cancelOrder.side_effect = cancel
+        items = self.b.symbol_close_items("SPY")
+        self.assertEqual(items, [dict(conid=123, quantity=4, protection_id=70)])
+        close_selection(self.b, items, 50, lambda: None, order_mode="MID")
+        [trade] = self.placed
+        self.assertEqual((trade.order.action, trade.order.totalQuantity, trade.order.orderType, trade.order.lmtPrice),
+                         ("SELL", 1, "LMT", 1.03))
+
+    def test_symbol_midpoint_buys_back_short_at_tick_rounded_limit(self):
+        self.holding(-3)
+        self.b._quote.return_value = {"bid": 1.00, "ask": 1.05}
+        close_symbol_midpoint(self.b, "SPY", lambda: None)
+        [trade] = self.placed
+        self.assertEqual((trade.order.action, trade.order.totalQuantity, trade.order.orderType, trade.order.lmtPrice),
+                         ("BUY", 3, "LMT", 1.02))
+
+    def test_quick_midpoint_quote_failure_leaves_protection_in_place(self):
+        self.attach_protective_stop()
+        self.b._quote.side_effect = BrokerError("行情不可用")
+        with self.assertRaisesRegex(ValueError, "行情不可用"):
+            close_symbol_midpoint(self.b, "SPY", lambda: None)
+        self.b.ib.cancelOrder.assert_not_called()
+        self.b.ib.placeOrder.assert_not_called()
 
     def test_one_click_replaces_old_stop_with_new_full_cost_even_if_lower(self):
         for kind in ("STP", "STP LMT", "TRAIL", "TRAIL LIMIT"):

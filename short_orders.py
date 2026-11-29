@@ -285,6 +285,8 @@ class ShortOrdersMixin:
         return self._order_dict(trade)
 
     def _place_short_order(self, detail, order):
+        if guard := getattr(self, "_position_action_guard", None):
+            guard()
         self._tokens.clear()
         getattr(self, "_close_tokens", {}).clear()
         try:

@@ -416,6 +416,8 @@ class PositionBrokerMixin:
                 if (repr(trade.order) != terms or trade.order.account != self.account or not self._ours(trade)
                         or trade.contract.conId != conid or time.monotonic() >= created + self.TOKEN_TTL):
                     raise failure("保护单或预览已变化，请重新预览。")
+                if guard := getattr(self, "_position_action_guard", None):
+                    guard()
                 try:
                     self.ib.cancelOrder(trade.order)
                 except Exception as exc:

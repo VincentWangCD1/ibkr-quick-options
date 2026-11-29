@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from position_reverse import band_from_order_ref
 from threading import RLock
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
@@ -303,6 +304,8 @@ class TradeHistoryStore:
         if old["source"] == "API" and new["source"] == "FLEX":
             # An API client's orderId is not a Flex IB Order ID.
             merged["order_id"] = new.get("order_id")
+        if not merged.get("entry_band") and new.get("entry_band"):
+            merged["entry_band"] = new["entry_band"]
         if not merged.get("perm_id") and new.get("perm_id"):
             merged["perm_id"] = new["perm_id"]
         # An old API fill without fees must not erase a late commission report
@@ -356,6 +359,7 @@ class TradeHistoryStore:
             strike=contract.strike, multiplier=contract.multiplier or None,
             currency=contract.currency, action=execution.side, quantity=execution.shares,
             price=execution.price, source="API", order_id=execution.orderId, perm_id=execution.permId,
+            entry_band=band_from_order_ref(getattr(execution, "orderRef", "")),
             exchange=getattr(execution, "exchange", ""),
             commission=getattr(report, "commission", None) if valid_report else None,
             commission_currency=getattr(report, "currency", "") if valid_report else "",
@@ -396,6 +400,9 @@ class TradeHistoryStore:
 
     def position_opening_cost(self, account, mode, conid, held, demo_session=None):
         from position_add import first_buy_cost
+        return first_buy_cost(self.contract_executions(account, mode, conid, demo_session), held)
+
+    def contract_executions(self, account, mode, conid, demo_session=None):
         account, mode = _scope(account, mode)
         # Apply corrections (including busts and reassignments) before filtering the contract.
         with self._lock:
@@ -409,7 +416,7 @@ class TradeHistoryStore:
         fills = [json.loads(r["payload"]) for r in rows]
         if demo_session:
             fills = [r for r in fills if r["exec_id"].startswith(f"DEMO:{demo_session}:")]
-        return first_buy_cost(fills, held)
+        return fills
 
     def last_session_pnl(self, account, mode, now=None):
         account, mode = _scope(account, mode)
@@ -706,6 +713,7 @@ def _parse_flex(raw, extension, account, report_timezone):
             realized_pnl=get("fifoPnlRealized", "realizedPnl", default=None), pnl_currency=currency,
             exchange=get("exchange"), order_type=get("orderType"), tif=get("timeInForce", "tif"),
             source="FLEX", order_id=get("ibOrderID"), open_close=get("openCloseIndicator"),
+            entry_band=band_from_order_ref(get("orderReference", "orderRef")),
             flex_trade_id=trade_id, trade_date=_flex_trade_date(get("tradeDate")))
         if exec_id:
             records.append(_normalize(dict(detail, exec_id=exec_id)))
