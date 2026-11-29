@@ -19,7 +19,7 @@ A Windows desktop tool for US equity and index options on Interactive Brokers. U
 ## 下载安装
 
 1. 在 Windows 安装 [64 位 Python 3.11](https://www.python.org/downloads/windows/)，安装时勾选 **Add python.exe to PATH**。
-2. 从仓库的 **Releases** 下载源码包，或点 **Code → Download ZIP**。右键 ZIP 选择「全部提取」，打开能看到 `install.bat` 的那层文件夹。
+2. 点击 [**下载最新版**](https://github.com/VincentWangCD1/ibkr-quick-options/releases/latest)，在 **Assets** 中下载文件名以 `-source.zip` 结尾的源码包。右键 ZIP 选择「全部提取」，打开能看到 `install.bat` 的文件夹。
 3. 双击 `install.bat`，等到出现 **Installation complete**。它会在当前目录创建 `.venv`，并按 `requirements.txt` 安装 ib_async、tzdata 和 Pillow。
 4. 双击 `start.bat`。第一次可选「离线演示」并点击「连接 / 开始」。装好依赖后，离线演示可直接运行。
 
