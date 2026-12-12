@@ -74,6 +74,32 @@ class HistoryUiMixin:
         self.flex_sync_btn.pack(side="left", padx=5)
         ttk.Button(online, text="停止同步", command=self.cancel_flex).pack(side="left")
         ttk.Label(online, text="包含手机 / TWS / API 成交；Flex 查询请勾选全部品种与渠道。", foreground="#687680").pack(side="left", padx=6)
+        def show_et_statistics():
+            from pathlib import Path
+            from session_stats import open_stats
+            current = self.history_data or {}
+            selected = (current.get("account"), current.get("mode"))
+            if not all(selected):
+                selected = (self.account.get(), self.session_mode)
+            def sync_selected(scope, first, last):
+                from trade_history import period_dates
+                if not self.connected:
+                    raise ValueError("请先在 IBKR 工具连接账户，再同步成交。")
+                current = self.history_data or {}
+                account = current.get("account") or self.account.get()
+                if scope and (scope[1] != self.session_mode or account and scope[0] != account):
+                    raise ValueError("请选当前已连接的 IBKR 账户。")
+                period_dates((first, last), tz_name="America/New_York")
+                self.history_custom_dates = (first, last)
+                self.history_applied_period = CUSTOM_PERIOD
+                self.history_period.set(CUSTOM_PERIOD)
+                self.history_timezone.set("纽约时间")
+                self.history_needs_sync = True
+                self.history_filter_changed()
+                return "已请求所选区间的成交。记录更新后会自动重算；超出 TWS 历史范围的成交需要 Flex 报表。"
+            open_stats(self.root, "ib", Path(self.worker.history_path),
+                       selected if all(selected) else None, sync_dates=sync_selected)
+        ttk.Button(online, text="美东交易日统计", command=show_et_statistics).pack(side="right", padx=4)
         self.history_view = self.var("卡片")
         view_box = ttk.Combobox(online, textvariable=self.history_view, values=("卡片", "表格", "记账明细"), state="readonly", width=10)
         view_box.pack(side="right")

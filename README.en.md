@@ -1,6 +1,16 @@
 # IBKR Quick Options
 
-**VincentWangCD** · Windows · v1.16.2 · [中文使用说明](README.md#中文使用说明)
+**VincentWangCD** · Windows · v1.16.3 · [中文使用说明](README.md#中文使用说明)
+
+## What's new in v1.16.3
+
+- Open **美东交易日统计** from execution history to review a calendar, performance curves, daily results and closed orders by New York date. Select a range or individual dates. The new statistics window currently uses Chinese labels.
+- Review split fills grouped by order, day and currency. The latest execution revision wins. Compare wins and losses by amount or position return, inspect available entry times and hide amounts. Unknown results stay separate.
+- The view reads synchronized records locally. Request a date range for the connected account or use Flex for older executions. For nonconsecutive dates, synchronization covers the entire span while the view counts only selected dates.
+- The cash presets now include **5%**. The order tool defaults to Client ID `47` and rejects `7`, `71` and `72`, reserved for data tools. Check any saved connection settings.
+- Launching again brings the existing window forward when possible. Initial placement respects the Windows work area.
+
+**Upgrading from v1.16.2** — Back up local data and extract the [full source package](https://github.com/VincentWangCD1/ibkr-quick-options/releases/latest) into a new folder. Follow the installation steps below. The new modules and icons are required. Choose Offline Demo to try the interface without connecting to a broker.
 
 A bilingual Windows desktop tool for US equity and index options on Interactive Brokers. Browse option chains, size entries by budget, manage positions through TWS or IB Gateway, and review execution history with IBKR Flex. The trading workflow supports standard USD options with a 100 multiplier.
 
@@ -19,7 +29,7 @@ Click **English** in the top-right corner to switch the running tool to English.
 
 1. Start TWS or IB Gateway on the same Windows PC, select **Paper Trading** or **Live Trading**, and finish signing in.
 2. In TWS, open **File / Edit → Global Configuration → API → Settings** (menu names vary by layout). Enable **Enable ActiveX and Socket Clients**. To submit orders, clear **Read-Only API**. Keep localhost access and enter the configured **Socket port** below. Apply the settings.
-3. In Quick Options, open **Account / Disconnect**, choose IBKR paper or live to match the session, and use host `127.0.0.1`. Enter a unique **Client ID** and the same port. TWS defaults are **7497 paper / 7496 live**. IB Gateway defaults are **4002 paper / 4001 live**. The value shown by your running platform takes precedence.
+3. In Quick Options, open **Account / Disconnect**, choose IBKR paper or live to match the session, and use host `127.0.0.1`. Enter a unique positive **Client ID** other than 7, 71 or 72 and the same port. TWS defaults are **7497 paper / 7496 live**. IB Gateway defaults are **4002 paper / 4001 live**. The value shown by your running platform takes precedence.
 4. Click **Connect / Start** and approve the local API connection if TWS asks. With one matching account the tool selects it. With multiple accounts it asks you to select one. Check the connection banner. Option order permissions and real-time quotes depend on your IBKR account. For connection errors, check mode, port, client ID and TWS's API prompt. [IBKR setup guide](https://www.interactivebrokers.com/campus/trading-lessons/installing-configuring-tws-for-the-api/)
 
 ## Use the tool

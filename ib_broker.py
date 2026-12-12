@@ -137,6 +137,8 @@ class IBBroker(MarketDataMixin, OrderAmendmentsMixin, ShortOrdersMixin, Position
         account = account.strip().upper()
         if int(client_id) <= 0:
             raise BrokerError("Client ID 必须大于 0，请勿使用会绑定手工订单的 0。")
+        if int(client_id) in (7, 71, 72):
+            raise BrokerError("这个 Client ID 已分配给行情抓取。下单工具默认用 47，可与抓取工具连接同一端口。")
         prefix = r"DU\d+" if mode == "PAPER" else r"U\d+"
         if account and not re.fullmatch(prefix, account):
             raise BrokerError("账户类型与所选模拟/实盘模式不符。")

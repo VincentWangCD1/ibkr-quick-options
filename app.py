@@ -1,5 +1,10 @@
 """IBKR Quick Options: compact desktop UI, one serialized broker worker."""
 from __future__ import annotations
+from window_startup import activate_existing, show_window
+WINDOW_ID = "QuickDesk.IBKR.Window"
+if __name__ == "__main__" and activate_existing(WINDOW_ID):
+    raise SystemExit
+
 import asyncio
 from collections import deque
 from itertools import islice
@@ -17,6 +22,7 @@ import localized_widgets as ttk
 from ui_language import Language, display, window_title
 from privacy_view import BeanStrip
 from quickoptions_version import APP_VERSION
+from desktop_window import configure_window, identify_process
 from popup_position import messagebox
 from entry_ui import BUDGET_SELECTION, EntryUiMixin, OPEN_SIDES, parse_chain_limit, direction_label
 from positions_ui import PositionsUiMixin
@@ -241,8 +247,7 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.normal_position_widths = {}
         root.bean_mode = self.bean_mode
         window_title(root, f"IBKR 快捷期权 V{APP_VERSION}")
-        root.geometry("1220x930")
-        root.minsize(1020, 780)
+        configure_window(root)
         self.usage_log = UsageLog(BASE / "logs", APP_VERSION)
         self.usage_handler = UsageHandler(self.usage_log)
         root.usage_journal, root.usage_handler = self.usage_log, self.usage_handler
@@ -433,10 +438,8 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(2, weight=1)
         ttk.Label(header, text=f"快捷期权 / Quick Options · V{APP_VERSION}", style="Title.TLabel").grid(row=0, column=0)
-        from PIL import ImageTk
-        from share_card import BRAND, brand_avatar
-        self.brand_image = ImageTk.PhotoImage(brand_avatar(28), master=self.root)
-        ttk.Label(header, text=f" 作者：{BRAND}", image=self.brand_image, compound="left", foreground="#78445e",
+        self.brand_image = tk.PhotoImage(file=str(Path(__file__).with_name("assets") / "toolbar-avatar.png"), master=self.root)
+        ttk.Label(header, text=" 作者：VincentWangCD", image=self.brand_image, compound="left", foreground="#78445e",
                   font=("Segoe UI", 10, "bold")).grid(row=0, column=1, padx=5)
         self.language_action = self.var("English" if self.language.code == "zh" else "简体中文")
         self.language_button = ttk.Button(header, textvariable=self.language_action, width=8, command=self.toggle_language)
@@ -557,9 +560,9 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
         self.percent_scale.grid(row=3, column=1, columnspan=3, sticky="ew", padx=4)
         presets = ttk.Frame(left)
         presets.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(0, 4))
-        for col, pct in enumerate((10, 25, 50, 75, 100)):
-            presets.columnconfigure(col, weight=1)
-            ttk.Button(presets, text=f"{pct}%", command=lambda p=pct: self.set_percent(p)).grid(row=0, column=col, sticky="ew", padx=2)
+        for col, pct in enumerate((5, 10, 25, 50, 75, 100)):
+            presets.columnconfigure(col, weight=1, uniform="cash")
+            ttk.Button(presets, text=f"{pct}%", width=4, command=lambda p=pct: self.set_percent(p)).grid(row=0, column=col, sticky="ew", padx=2)
         self.slippage, self.fee, self.min_fee, self.cap = self.var(5), self.var(1), self.var(1), self.var(10000)
         for index, (label, variable) in enumerate((("滑点预留 %", self.slippage), ("手续费 $/张", self.fee), ("最低费用 $", self.min_fee), ("最多张数", self.cap))):
             row, col = 5 + index // 2, (index % 2) * 2
@@ -2046,9 +2049,12 @@ class App(EntryUiMixin, PositionsUiMixin, HistoryUiMixin, PanelFocusMixin):
 
 def main():
     logging.basicConfig(level=logging.WARNING)
+    identify_process()
     root = tk.Tk()
+    root.withdraw()
     try:
         App(root)
+        show_window(root, WINDOW_ID)
         root.mainloop()
     except Exception:
         logging.exception("程序未处理异常")

@@ -72,10 +72,13 @@ def unit_fee(row):
     return None
 
 
-def closing_trades(records, displayed, timezone):
+def closing_trades(records, displayed, timezone, *, opening_times=None):
     """Allocate each opening fill once, including openings before the visible range."""
-    visible = {r["exec_id"] for r in displayed if is_option(r)}
-    contracts = {(r["conid"], r["currency"]) for r in displayed if is_option(r)}
+    # Statistics can also request opening times for other identifiable contracts.
+    # Keep the historical option recaps the same for every caller.
+    selected = [r for r in displayed if is_option(r) or (opening_times is not None and r.get("conid"))]
+    visible = {r["exec_id"] for r in selected}
+    contracts = {(r["conid"], r["currency"]) for r in selected}
     lots_by_contract = defaultdict(deque)
     results = {}
     zone = ZoneInfo(timezone)
@@ -84,7 +87,7 @@ def closing_trades(records, displayed, timezone):
         return datetime.fromisoformat(row["timestamp"]).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
 
     ordered = sorted((r for r in records if (r["conid"], r["currency"]) in contracts),
-                     key=lambda r: (r["timestamp"], r["exec_id"]))
+                     key=lambda r: (datetime.fromisoformat(r["timestamp"]), r["exec_id"]))
     for row in ordered:
         qty = dec(row["quantity"])
         if qty <= 0:
@@ -139,7 +142,9 @@ def closing_trades(records, displayed, timezone):
                 result.update(open_price=float(entry_value / count), open_first=min(times), open_last=max(times),
                               premium=float(basis), basis=float(basis + entry_fees), gross=float(gross),
                               net=float(net) if net is not None else None)
-        if result.get("gross") is not None or result["reported"] is not None:
+                if opening_times is not None:
+                    opening_times[row["exec_id"]] = datetime.fromisoformat(legs[0][0]["timestamp"])
+        if is_option(row) and (result.get("gross") is not None or result["reported"] is not None):
             results[row["exec_id"]] = result
     return results
 
